@@ -14,4 +14,4 @@ publish = false
 [dependencies]
 # Must stay on the same release line as the `windows-core` dependency of the
 # main crate: the generated code calls into windows-core.
-windows-bindgen = "=0.100.0"
+windows-bindgen = "=0.102.0"
