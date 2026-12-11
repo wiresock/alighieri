@@ -656,7 +656,7 @@ provision() {
     created_user=0
     lock_held=0
     # Invoked by the EXIT trap; shellcheck cannot see trap dispatch.
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     rollback() {
       # Delete records this invocation uniquely created, even if UniqueID/GID
       # assignment never succeeded. created_* is not set merely because
@@ -855,7 +855,7 @@ install_tree() {
     fi
 
     # Invoked by the EXIT trap; shellcheck cannot see trap dispatch.
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     write_recovery_marker() {
       {
         echo "incomplete"
@@ -866,7 +866,7 @@ install_tree() {
     }
 
     # Invoked by the EXIT trap; shellcheck cannot see trap dispatch.
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     restore_previous_generation() {
       local failed=0 bin_ok=1 conf_ok=1 withhold_plist=0
       if [[ -n "${backup_bin:-}" && -f "$backup_bin" ]]; then
@@ -914,7 +914,7 @@ install_tree() {
     }
 
     # Invoked by the EXIT trap; shellcheck cannot see trap dispatch.
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     report_mixed_tree() {
       echo "macos-daemon: restore failed; live files may mix generations and must not be started" >&2
       echo "macos-daemon: live binary=$root/bin/alighieri backup=${backup_bin:-<none>}" >&2
@@ -924,7 +924,7 @@ install_tree() {
     }
 
     # Invoked by the EXIT trap; shellcheck cannot see trap dispatch.
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     cleanup_staged() {
       set +e
       rm -f -- ${staged_bin:+"$staged_bin"} ${staged_conf:+"$staged_conf"} ${staged_plist:+"$staged_plist"}
