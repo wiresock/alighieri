@@ -4,12 +4,13 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr;
 use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
-use windows_core::{BOOL, PCWSTR, PWSTR};
+use windows_core::{BOOL, PWSTR};
 
 use super::bindings::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -21,7 +22,7 @@ use super::bindings::{
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use super::bindings::{
-    LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, HANDLE, HLOCAL,
+    LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, HANDLE,
 };
 
 /// Local-only pipe used by the single-session MVP.
@@ -38,12 +39,13 @@ impl SecurityDescriptor {
         // Elevated tokens can otherwise default the object owner to the
         // Administrators group. Pin OW to the creating user, regardless of UAC.
         let sddl = format!("O:{}{PIPE_SDDL}", current_user_sid()?);
-        let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: `sddl` is NUL-terminated and `descriptor` is an out pointer.
+        let mut sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated, owned and only read by the call;
+        // `descriptor` is an out pointer.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sddl.as_ptr()),
+                PWSTR(sddl.as_mut_ptr()),
                 SDDL_REVISION_1,
                 &mut descriptor,
                 None,
@@ -57,11 +59,11 @@ impl SecurityDescriptor {
 
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
-        if !self.0 .0.is_null() {
+        if !self.0.is_null() {
             // SAFETY: the conversion API allocated this descriptor with LocalAlloc
             // and this RAII object owns it exactly once.
             unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+                let _ = LocalFree(Some(self.0));
             }
         }
     }
@@ -78,7 +80,7 @@ fn create_server_at(pipe_name: &str) -> io::Result<NamedPipeServer> {
     let descriptor = SecurityDescriptor::owner_only()?;
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0 .0,
+        lpSecurityDescriptor: descriptor.0,
         bInheritHandle: BOOL(0),
     };
     let mut options = ServerOptions::new();
@@ -134,13 +136,13 @@ async fn connect_client_at(pipe_name: &str) -> io::Result<NamedPipeClient> {
 }
 
 fn validate_server_owner(client: &NamedPipeClient, expected_owner: &str) -> io::Result<()> {
-    let mut owner = PSID::default();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut owner: PSID = ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: query the connected kernel object, not its replaceable name.
     // Windows allocates the descriptor; `owner` points inside that allocation.
     let result = windows_core::WIN32_ERROR(unsafe {
         GetSecurityInfo(
-            HANDLE(client.as_raw_handle()),
+            client.as_raw_handle(),
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
             Some(&mut owner),
@@ -166,24 +168,17 @@ fn validate_server_owner(client: &NamedPipeClient, expected_owner: &str) -> io::
 }
 
 fn current_user_sid() -> io::Result<String> {
-    let mut token = HANDLE::default();
+    let mut token: HANDLE = ptr::null_mut();
     // SAFETY: the process pseudo-handle is valid and token is writable.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
         .ok()
         .map_err(windows_error)?;
     // SAFETY: OpenProcessToken returned a new owned handle on success.
-    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let mut length = 0;
     // SAFETY: the live token is queried only for the required buffer size.
-    let query = unsafe {
-        GetTokenInformation(
-            HANDLE(token.as_raw_handle()),
-            TokenUser,
-            None,
-            0,
-            &mut length,
-        )
-    };
+    let query =
+        unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, None, 0, &mut length) };
     let error = query.ok().err().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -199,7 +194,7 @@ fn current_user_sid() -> io::Result<String> {
     // SAFETY: buffer has the required size/alignment and token remains live.
     unsafe {
         GetTokenInformation(
-            HANDLE(token.as_raw_handle()),
+            token.as_raw_handle(),
             TokenUser,
             Some(buffer.as_mut_ptr().cast()),
             length,
@@ -220,7 +215,7 @@ fn sid_string(sid: PSID) -> io::Result<String> {
         .map_err(windows_error)?;
     // SAFETY: successful conversion yields a NUL-terminated LocalAlloc string.
     let result = unsafe { text.to_string() }.map_err(io::Error::other);
-    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    unsafe { LocalFree(Some(text.0.cast())) };
     result
 }
 
@@ -400,11 +395,11 @@ mod tests {
 
         let pipe_name = format!(r"\\.\pipe\alighieri-rdp-access-test-{}", std::process::id());
         let server = create_server_at(&pipe_name).unwrap();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: query the live kernel object's installed security descriptor.
         let status = windows_core::WIN32_ERROR(unsafe {
             GetSecurityInfo(
-                HANDLE(server.as_raw_handle()),
+                server.as_raw_handle(),
                 SE_KERNEL_OBJECT,
                 OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 None,
@@ -426,13 +421,13 @@ mod tests {
             ("S-1-5-18".to_owned(), true),
             ("S-1-5-21-1-2-3-1001".to_owned(), false),
         ] {
-            let wide: Vec<u16> = sid.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut principal = PSID::default();
-            let mut manager = AUTHZ_RESOURCE_MANAGER_HANDLE::default();
-            let mut context = AUTHZ_CLIENT_CONTEXT_HANDLE::default();
+            let mut wide: Vec<u16> = sid.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut principal: PSID = ptr::null_mut();
+            let mut manager: AUTHZ_RESOURCE_MANAGER_HANDLE = ptr::null_mut();
+            let mut context: AUTHZ_CLIENT_CONTEXT_HANDLE = ptr::null_mut();
             let mut granted = 0;
             let mut access_error = 0;
-            let request = AUTHZ_ACCESS_REQUEST {
+            let mut request = AUTHZ_ACCESS_REQUEST {
                 DesiredAccess: desired,
                 ..Default::default()
             };
@@ -446,13 +441,13 @@ mod tests {
             // handles and the converted SID are released before assertions.
             let result = unsafe {
                 (|| -> windows_core::Result<()> {
-                    ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut principal).ok()?;
+                    ConvertStringSidToSidW(PWSTR(wide.as_mut_ptr()), &mut principal).ok()?;
                     AuthzInitializeResourceManager(
                         AUTHZ_RM_FLAG_NO_AUDIT,
                         None,
                         None,
                         None,
-                        PCWSTR::null(),
+                        None,
                         &mut manager,
                     )
                     .ok()?;
@@ -469,10 +464,11 @@ mod tests {
                     AuthzAccessCheck(
                         0,
                         context,
-                        &request,
+                        &mut request,
                         None,
                         descriptor.0,
                         None,
+                        0,
                         &mut reply,
                         None,
                     )
@@ -482,7 +478,7 @@ mod tests {
             unsafe {
                 let _ = AuthzFreeContext(context);
                 let _ = AuthzFreeResourceManager(manager);
-                let _ = LocalFree(Some(HLOCAL(principal.0)));
+                let _ = LocalFree(Some(principal));
             }
             result.expect("evaluate pipe DACL using AuthzAccessCheck");
             assert_eq!(

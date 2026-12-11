@@ -14,14 +14,15 @@
 pub unsafe fn AuthzAccessCheck(
     flags: AUTHZ_ACCESS_CHECK_FLAGS,
     hauthzclientcontext: AUTHZ_CLIENT_CONTEXT_HANDLE,
-    prequest: *const AUTHZ_ACCESS_REQUEST,
+    prequest: *mut AUTHZ_ACCESS_REQUEST,
     hauditevent: Option<AUTHZ_AUDIT_EVENT_HANDLE>,
     psecuritydescriptor: PSECURITY_DESCRIPTOR,
-    optionalsecuritydescriptorarray: Option<&[PSECURITY_DESCRIPTOR]>,
+    optionalsecuritydescriptorarray: Option<*mut PSECURITY_DESCRIPTOR>,
+    optionalsecuritydescriptorcount: u32,
     preply: *mut AUTHZ_ACCESS_REPLY,
     phaccesscheckresults: Option<*mut AUTHZ_ACCESS_CHECK_RESULTS_HANDLE>,
 ) -> windows_core::BOOL {
-    windows_core::link!("authz.dll" "system" fn AuthzAccessCheck(flags : AUTHZ_ACCESS_CHECK_FLAGS, hauthzclientcontext : AUTHZ_CLIENT_CONTEXT_HANDLE, prequest : *const AUTHZ_ACCESS_REQUEST, hauditevent : AUTHZ_AUDIT_EVENT_HANDLE, psecuritydescriptor : PSECURITY_DESCRIPTOR, optionalsecuritydescriptorarray : *const PSECURITY_DESCRIPTOR, optionalsecuritydescriptorcount : u32, preply : *mut AUTHZ_ACCESS_REPLY, phaccesscheckresults : *mut AUTHZ_ACCESS_CHECK_RESULTS_HANDLE) -> windows_core::BOOL);
+    windows_core::link!("authz.dll" "system" fn AuthzAccessCheck(flags : AUTHZ_ACCESS_CHECK_FLAGS, hauthzclientcontext : AUTHZ_CLIENT_CONTEXT_HANDLE, prequest : *mut AUTHZ_ACCESS_REQUEST, hauditevent : AUTHZ_AUDIT_EVENT_HANDLE, psecuritydescriptor : PSECURITY_DESCRIPTOR, optionalsecuritydescriptorarray : *mut PSECURITY_DESCRIPTOR, optionalsecuritydescriptorcount : u32, preply : *mut AUTHZ_ACCESS_REPLY, phaccesscheckresults : *mut AUTHZ_ACCESS_CHECK_RESULTS_HANDLE) -> windows_core::BOOL);
     unsafe {
         AuthzAccessCheck(
             flags,
@@ -29,8 +30,8 @@ pub unsafe fn AuthzAccessCheck(
             prequest,
             hauditevent.unwrap_or(core::mem::zeroed()) as _,
             psecuritydescriptor,
-            optionalsecuritydescriptorarray.map_or(core::ptr::null(), |slice| slice.as_ptr()),
-            optionalsecuritydescriptorarray.map_or(0, |slice| slice.len().try_into().unwrap()),
+            optionalsecuritydescriptorarray.unwrap_or(core::mem::zeroed()) as _,
+            optionalsecuritydescriptorcount,
             preply as _,
             phaccesscheckresults.unwrap_or(core::mem::zeroed()) as _,
         )
@@ -55,12 +56,12 @@ pub unsafe fn AuthzInitializeContextFromSid(
     flags: u32,
     usersid: PSID,
     hauthzresourcemanager: AUTHZ_RESOURCE_MANAGER_HANDLE,
-    pexpirationtime: Option<*const i64>,
+    pexpirationtime: Option<*mut i64>,
     identifier: LUID,
-    dynamicgroupargs: Option<*const core::ffi::c_void>,
+    dynamicgroupargs: Option<*mut core::ffi::c_void>,
     phauthzclientcontext: *mut AUTHZ_CLIENT_CONTEXT_HANDLE,
 ) -> windows_core::BOOL {
-    windows_core::link!("authz.dll" "system" fn AuthzInitializeContextFromSid(flags : u32, usersid : PSID, hauthzresourcemanager : AUTHZ_RESOURCE_MANAGER_HANDLE, pexpirationtime : *const i64, identifier : LUID, dynamicgroupargs : *const core::ffi::c_void, phauthzclientcontext : *mut AUTHZ_CLIENT_CONTEXT_HANDLE) -> windows_core::BOOL);
+    windows_core::link!("authz.dll" "system" fn AuthzInitializeContextFromSid(flags : u32, usersid : PSID, hauthzresourcemanager : AUTHZ_RESOURCE_MANAGER_HANDLE, pexpirationtime : *mut i64, identifier : LUID, dynamicgroupargs : *mut core::ffi::c_void, phauthzclientcontext : *mut AUTHZ_CLIENT_CONTEXT_HANDLE) -> windows_core::BOOL);
     unsafe {
         AuthzInitializeContextFromSid(
             flags,
@@ -74,25 +75,22 @@ pub unsafe fn AuthzInitializeContextFromSid(
     }
 }
 #[inline]
-pub unsafe fn AuthzInitializeResourceManager<P4>(
+pub unsafe fn AuthzInitializeResourceManager(
     flags: u32,
     pfndynamicaccesscheck: PFN_AUTHZ_DYNAMIC_ACCESS_CHECK,
     pfncomputedynamicgroups: PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS,
     pfnfreedynamicgroups: PFN_AUTHZ_FREE_DYNAMIC_GROUPS,
-    szresourcemanagername: P4,
+    szresourcemanagername: Option<windows_core::PWSTR>,
     phauthzresourcemanager: *mut AUTHZ_RESOURCE_MANAGER_HANDLE,
-) -> windows_core::BOOL
-where
-    P4: windows_core::Param<windows_core::PCWSTR>,
-{
-    windows_core::link!("authz.dll" "system" fn AuthzInitializeResourceManager(flags : u32, pfndynamicaccesscheck : PFN_AUTHZ_DYNAMIC_ACCESS_CHECK, pfncomputedynamicgroups : PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS, pfnfreedynamicgroups : PFN_AUTHZ_FREE_DYNAMIC_GROUPS, szresourcemanagername : windows_core::PCWSTR, phauthzresourcemanager : *mut AUTHZ_RESOURCE_MANAGER_HANDLE) -> windows_core::BOOL);
+) -> windows_core::BOOL {
+    windows_core::link!("authz.dll" "system" fn AuthzInitializeResourceManager(flags : u32, pfndynamicaccesscheck : PFN_AUTHZ_DYNAMIC_ACCESS_CHECK, pfncomputedynamicgroups : PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS, pfnfreedynamicgroups : PFN_AUTHZ_FREE_DYNAMIC_GROUPS, szresourcemanagername : windows_core::PWSTR, phauthzresourcemanager : *mut AUTHZ_RESOURCE_MANAGER_HANDLE) -> windows_core::BOOL);
     unsafe {
         AuthzInitializeResourceManager(
             flags,
             pfndynamicaccesscheck,
             pfncomputedynamicgroups,
             pfnfreedynamicgroups,
-            szresourcemanagername.param().abi(),
+            szresourcemanagername.unwrap_or(core::mem::zeroed()) as _,
             phauthzresourcemanager as _,
         )
     }
@@ -104,33 +102,32 @@ pub unsafe fn CloseHandle(hobject: HANDLE) -> windows_core::BOOL {
 }
 #[inline]
 pub unsafe fn CoInitializeEx(
-    pvreserved: Option<*const core::ffi::c_void>,
+    pvreserved: Option<*mut core::ffi::c_void>,
     dwcoinit: u32,
 ) -> windows_core::HRESULT {
-    windows_core::link!("ole32.dll" "system" fn CoInitializeEx(pvreserved : *const core::ffi::c_void, dwcoinit : u32) -> windows_core::HRESULT);
+    windows_core::link!("ole32.dll" "system" fn CoInitializeEx(pvreserved : *mut core::ffi::c_void, dwcoinit : u32) -> windows_core::HRESULT);
     unsafe { CoInitializeEx(pvreserved.unwrap_or(core::mem::zeroed()) as _, dwcoinit) }
 }
 #[inline]
 pub unsafe fn CoRegisterClassObject<P1>(
-    rclsid: *const windows_core::GUID,
+    rclsid: *mut windows_core::GUID,
     punk: P1,
     dwclscontext: CLSCTX,
     flags: u32,
-) -> windows_core::Result<u32>
+    lpdwregister: *mut u32,
+) -> windows_core::HRESULT
 where
     P1: windows_core::Param<windows_core::IUnknown>,
 {
-    windows_core::link!("ole32.dll" "system" fn CoRegisterClassObject(rclsid : *const windows_core::GUID, punk : *mut core::ffi::c_void, dwclscontext : CLSCTX, flags : u32, lpdwregister : *mut u32) -> windows_core::HRESULT);
+    windows_core::link!("ole32.dll" "system" fn CoRegisterClassObject(rclsid : *mut windows_core::GUID, punk : *mut core::ffi::c_void, dwclscontext : CLSCTX, flags : u32, lpdwregister : *mut u32) -> windows_core::HRESULT);
     unsafe {
-        let mut result__ = core::mem::zeroed();
         CoRegisterClassObject(
             rclsid,
             punk.param().abi(),
             dwclscontext,
             flags,
-            &mut result__,
+            lpdwregister as _,
         )
-        .map(|| result__)
     }
 }
 #[inline]
@@ -157,19 +154,16 @@ pub unsafe fn ConvertSidToStringSidW(
     unsafe { ConvertSidToStringSidW(sid, stringsid as _) }
 }
 #[inline]
-pub unsafe fn ConvertStringSecurityDescriptorToSecurityDescriptorW<P0>(
-    stringsecuritydescriptor: P0,
+pub unsafe fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    stringsecuritydescriptor: windows_core::PWSTR,
     stringsdrevision: u32,
     securitydescriptor: *mut PSECURITY_DESCRIPTOR,
     securitydescriptorsize: Option<*mut u32>,
-) -> windows_core::BOOL
-where
-    P0: windows_core::Param<windows_core::PCWSTR>,
-{
-    windows_core::link!("advapi32.dll" "system" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(stringsecuritydescriptor : windows_core::PCWSTR, stringsdrevision : u32, securitydescriptor : *mut PSECURITY_DESCRIPTOR, securitydescriptorsize : *mut u32) -> windows_core::BOOL);
+) -> windows_core::BOOL {
+    windows_core::link!("advapi32.dll" "system" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(stringsecuritydescriptor : windows_core::PWSTR, stringsdrevision : u32, securitydescriptor : *mut PSECURITY_DESCRIPTOR, securitydescriptorsize : *mut u32) -> windows_core::BOOL);
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            stringsecuritydescriptor.param().abi(),
+            stringsecuritydescriptor,
             stringsdrevision,
             securitydescriptor as _,
             securitydescriptorsize.unwrap_or(core::mem::zeroed()) as _,
@@ -177,30 +171,27 @@ where
     }
 }
 #[inline]
-pub unsafe fn ConvertStringSidToSidW<P0>(stringsid: P0, sid: *mut PSID) -> windows_core::BOOL
-where
-    P0: windows_core::Param<windows_core::PCWSTR>,
-{
-    windows_core::link!("advapi32.dll" "system" fn ConvertStringSidToSidW(stringsid : windows_core::PCWSTR, sid : *mut PSID) -> windows_core::BOOL);
-    unsafe { ConvertStringSidToSidW(stringsid.param().abi(), sid as _) }
+pub unsafe fn ConvertStringSidToSidW(
+    stringsid: windows_core::PWSTR,
+    sid: *mut PSID,
+) -> windows_core::BOOL {
+    windows_core::link!("advapi32.dll" "system" fn ConvertStringSidToSidW(stringsid : windows_core::PWSTR, sid : *mut PSID) -> windows_core::BOOL);
+    unsafe { ConvertStringSidToSidW(stringsid, sid as _) }
 }
 #[inline]
-pub unsafe fn CreateEventW<P3>(
-    lpeventattributes: Option<*const SECURITY_ATTRIBUTES>,
+pub unsafe fn CreateEventW(
+    lpeventattributes: Option<*mut SECURITY_ATTRIBUTES>,
     bmanualreset: bool,
     binitialstate: bool,
-    lpname: P3,
-) -> HANDLE
-where
-    P3: windows_core::Param<windows_core::PCWSTR>,
-{
-    windows_core::link!("kernel32.dll" "system" fn CreateEventW(lpeventattributes : *const SECURITY_ATTRIBUTES, bmanualreset : windows_core::BOOL, binitialstate : windows_core::BOOL, lpname : windows_core::PCWSTR) -> HANDLE);
+    lpname: Option<windows_core::PWSTR>,
+) -> HANDLE {
+    windows_core::link!("kernel32.dll" "system" fn CreateEventW(lpeventattributes : *mut SECURITY_ATTRIBUTES, bmanualreset : windows_core::BOOL, binitialstate : windows_core::BOOL, lpname : windows_core::PWSTR) -> HANDLE);
     unsafe {
         CreateEventW(
             lpeventattributes.unwrap_or(core::mem::zeroed()) as _,
             bmanualreset.into(),
             binitialstate.into(),
-            lpname.param().abi(),
+            lpname.unwrap_or(core::mem::zeroed()) as _,
         )
     }
 }
@@ -273,28 +264,24 @@ pub unsafe fn RegCloseKey(hkey: HKEY) -> WIN32_ERROR {
     unsafe { RegCloseKey(hkey) }
 }
 #[inline]
-pub unsafe fn RegCreateKeyExW<P1, P3>(
+pub unsafe fn RegCreateKeyExW(
     hkey: HKEY,
-    lpsubkey: P1,
+    lpsubkey: windows_core::PWSTR,
     reserved: Option<u32>,
-    lpclass: P3,
+    lpclass: Option<windows_core::PWSTR>,
     dwoptions: REG_OPEN_CREATE_OPTIONS,
     samdesired: REG_SAM_FLAGS,
-    lpsecurityattributes: Option<*const SECURITY_ATTRIBUTES>,
+    lpsecurityattributes: Option<*mut SECURITY_ATTRIBUTES>,
     phkresult: *mut HKEY,
     lpdwdisposition: Option<*mut REG_CREATE_KEY_DISPOSITION>,
-) -> WIN32_ERROR
-where
-    P1: windows_core::Param<windows_core::PCWSTR>,
-    P3: windows_core::Param<windows_core::PCWSTR>,
-{
-    windows_core::link!("advapi32.dll" "system" fn RegCreateKeyExW(hkey : HKEY, lpsubkey : windows_core::PCWSTR, reserved : u32, lpclass : windows_core::PCWSTR, dwoptions : REG_OPEN_CREATE_OPTIONS, samdesired : REG_SAM_FLAGS, lpsecurityattributes : *const SECURITY_ATTRIBUTES, phkresult : *mut HKEY, lpdwdisposition : *mut REG_CREATE_KEY_DISPOSITION) -> WIN32_ERROR);
+) -> WIN32_ERROR {
+    windows_core::link!("advapi32.dll" "system" fn RegCreateKeyExW(hkey : HKEY, lpsubkey : windows_core::PWSTR, reserved : u32, lpclass : windows_core::PWSTR, dwoptions : REG_OPEN_CREATE_OPTIONS, samdesired : REG_SAM_FLAGS, lpsecurityattributes : *mut SECURITY_ATTRIBUTES, phkresult : *mut HKEY, lpdwdisposition : *mut REG_CREATE_KEY_DISPOSITION) -> WIN32_ERROR);
     unsafe {
         RegCreateKeyExW(
             hkey,
-            lpsubkey.param().abi(),
+            lpsubkey,
             reserved.unwrap_or(core::mem::zeroed()) as _,
-            lpclass.param().abi(),
+            lpclass.unwrap_or(core::mem::zeroed()) as _,
             dwoptions,
             samdesired,
             lpsecurityattributes.unwrap_or(core::mem::zeroed()) as _,
@@ -304,33 +291,28 @@ where
     }
 }
 #[inline]
-pub unsafe fn RegDeleteTreeW<P1>(hkey: HKEY, lpsubkey: P1) -> WIN32_ERROR
-where
-    P1: windows_core::Param<windows_core::PCWSTR>,
-{
-    windows_core::link!("advapi32.dll" "system" fn RegDeleteTreeW(hkey : HKEY, lpsubkey : windows_core::PCWSTR) -> WIN32_ERROR);
-    unsafe { RegDeleteTreeW(hkey, lpsubkey.param().abi()) }
+pub unsafe fn RegDeleteTreeW(hkey: HKEY, lpsubkey: Option<windows_core::PWSTR>) -> WIN32_ERROR {
+    windows_core::link!("advapi32.dll" "system" fn RegDeleteTreeW(hkey : HKEY, lpsubkey : windows_core::PWSTR) -> WIN32_ERROR);
+    unsafe { RegDeleteTreeW(hkey, lpsubkey.unwrap_or(core::mem::zeroed()) as _) }
 }
 #[inline]
-pub unsafe fn RegSetValueExW<P1>(
+pub unsafe fn RegSetValueExW(
     hkey: HKEY,
-    lpvaluename: P1,
+    lpvaluename: Option<windows_core::PWSTR>,
     reserved: Option<u32>,
     dwtype: REG_VALUE_TYPE,
-    lpdata: Option<&[u8]>,
-) -> WIN32_ERROR
-where
-    P1: windows_core::Param<windows_core::PCWSTR>,
-{
-    windows_core::link!("advapi32.dll" "system" fn RegSetValueExW(hkey : HKEY, lpvaluename : windows_core::PCWSTR, reserved : u32, dwtype : REG_VALUE_TYPE, lpdata : *const u8, cbdata : u32) -> WIN32_ERROR);
+    lpdata: Option<*mut u8>,
+    cbdata: u32,
+) -> WIN32_ERROR {
+    windows_core::link!("advapi32.dll" "system" fn RegSetValueExW(hkey : HKEY, lpvaluename : windows_core::PWSTR, reserved : u32, dwtype : REG_VALUE_TYPE, lpdata : *mut u8, cbdata : u32) -> WIN32_ERROR);
     unsafe {
         RegSetValueExW(
             hkey,
-            lpvaluename.param().abi(),
+            lpvaluename.unwrap_or(core::mem::zeroed()) as _,
             reserved.unwrap_or(core::mem::zeroed()) as _,
             dwtype,
-            lpdata.map_or(core::ptr::null(), |slice| slice.as_ptr()),
-            lpdata.map_or(0, |slice| slice.len().try_into().unwrap()),
+            lpdata.unwrap_or(core::mem::zeroed()) as _,
+            cbdata,
         )
     }
 }
@@ -353,12 +335,13 @@ pub unsafe fn WTSVirtualChannelClose(hchannelhandle: HANDLE) -> windows_core::BO
     unsafe { WTSVirtualChannelClose(hchannelhandle) }
 }
 #[inline]
-pub unsafe fn WTSVirtualChannelOpenEx<P1>(sessionid: u32, pvirtualname: P1, flags: u32) -> HANDLE
-where
-    P1: windows_core::Param<windows_core::PCSTR>,
-{
-    windows_core::link!("wtsapi32.dll" "system" fn WTSVirtualChannelOpenEx(sessionid : u32, pvirtualname : windows_core::PCSTR, flags : u32) -> HANDLE);
-    unsafe { WTSVirtualChannelOpenEx(sessionid, pvirtualname.param().abi(), flags) }
+pub unsafe fn WTSVirtualChannelOpenEx(
+    sessionid: u32,
+    pvirtualname: windows_core::PSTR,
+    flags: u32,
+) -> HANDLE {
+    windows_core::link!("wtsapi32.dll" "system" fn WTSVirtualChannelOpenEx(sessionid : u32, pvirtualname : windows_core::PSTR, flags : u32) -> HANDLE);
+    unsafe { WTSVirtualChannelOpenEx(sessionid, pvirtualname, flags) }
 }
 #[inline]
 pub unsafe fn WTSVirtualChannelRead(
@@ -374,18 +357,12 @@ pub unsafe fn WTSVirtualChannelRead(
 #[inline]
 pub unsafe fn WTSVirtualChannelWrite(
     hchannelhandle: HANDLE,
-    buffer: &[u8],
+    buffer: windows_core::PSTR,
+    length: u32,
     pbyteswritten: *mut u32,
 ) -> windows_core::BOOL {
-    windows_core::link!("wtsapi32.dll" "system" fn WTSVirtualChannelWrite(hchannelhandle : HANDLE, buffer : windows_core::PCSTR, length : u32, pbyteswritten : *mut u32) -> windows_core::BOOL);
-    unsafe {
-        WTSVirtualChannelWrite(
-            hchannelhandle,
-            core::mem::transmute(buffer.as_ptr()),
-            buffer.len().try_into().unwrap(),
-            pbyteswritten as _,
-        )
-    }
+    windows_core::link!("wtsapi32.dll" "system" fn WTSVirtualChannelWrite(hchannelhandle : HANDLE, buffer : windows_core::PSTR, length : u32, pbyteswritten : *mut u32) -> windows_core::BOOL);
+    unsafe { WTSVirtualChannelWrite(hchannelhandle, buffer, length, pbyteswritten as _) }
 }
 #[inline]
 pub unsafe fn WaitForSingleObject(hhandle: HANDLE, dwmilliseconds: u32) -> WAIT_EVENT {
@@ -410,19 +387,22 @@ pub struct ACL {
 }
 pub type AUTHZ_ACCESS_CHECK_FLAGS = u32;
 pub const AUTHZ_ACCESS_CHECK_NO_DEEP_COPY_SD: AUTHZ_ACCESS_CHECK_FLAGS = 1;
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct AUTHZ_ACCESS_CHECK_RESULTS_HANDLE(pub *mut core::ffi::c_void);
+pub type AUTHZ_ACCESS_CHECK_RESULTS_HANDLE = *mut core::ffi::c_void;
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AUTHZ_ACCESS_REPLY {
     pub ResultListLength: u32,
     pub GrantedAccessMask: *mut u32,
     pub SaclEvaluationResults: *mut AUTHZ_GENERATE_RESULTS,
     pub Error: *mut u32,
 }
+impl Default for AUTHZ_ACCESS_REPLY {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AUTHZ_ACCESS_REQUEST {
     pub DesiredAccess: u32,
     pub PrincipalSelfSid: PSID,
@@ -430,17 +410,16 @@ pub struct AUTHZ_ACCESS_REQUEST {
     pub ObjectTypeListLength: u32,
     pub OptionalArguments: *mut core::ffi::c_void,
 }
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct AUTHZ_AUDIT_EVENT_HANDLE(pub *mut core::ffi::c_void);
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct AUTHZ_CLIENT_CONTEXT_HANDLE(pub *mut core::ffi::c_void);
+impl Default for AUTHZ_ACCESS_REQUEST {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+pub type AUTHZ_AUDIT_EVENT_HANDLE = *mut core::ffi::c_void;
+pub type AUTHZ_CLIENT_CONTEXT_HANDLE = *mut core::ffi::c_void;
 pub type AUTHZ_GENERATE_RESULTS = u32;
 pub type AUTHZ_RESOURCE_MANAGER_FLAGS = u32;
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct AUTHZ_RESOURCE_MANAGER_HANDLE(pub *mut core::ffi::c_void);
+pub type AUTHZ_RESOURCE_MANAGER_HANDLE = *mut core::ffi::c_void;
 pub const AUTHZ_RM_FLAG_NO_AUDIT: AUTHZ_RESOURCE_MANAGER_FLAGS = 1;
 pub const AUTHZ_SKIP_TOKEN_GROUPS: u32 = 2;
 pub const CLASS_E_NOAGGREGATION: windows_core::HRESULT = windows_core::HRESULT(0x80040110_u32 as _);
@@ -464,21 +443,16 @@ pub const ERROR_SUCCESS: WIN32_ERROR = 0;
 pub const ERROR_TIMEOUT: WIN32_ERROR = 1460;
 pub const E_INVALIDARG: windows_core::HRESULT = windows_core::HRESULT(0x80070057_u32 as _);
 pub const E_OUTOFMEMORY: windows_core::HRESULT = windows_core::HRESULT(0x8007000E_u32 as _);
+pub const E_POINTER: windows_core::HRESULT = windows_core::HRESULT(0x80004003_u32 as _);
 pub type FILE_ACCESS_RIGHTS = u32;
 pub const FILE_GENERIC_READ: FILE_ACCESS_RIGHTS = 1179785;
 pub const FILE_GENERIC_WRITE: FILE_ACCESS_RIGHTS = 1179926;
 pub const GROUP_SECURITY_INFORMATION: OBJECT_SECURITY_INFORMATION = 2;
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct HANDLE(pub *mut core::ffi::c_void);
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct HKEY(pub *mut core::ffi::c_void);
-pub const HKEY_CURRENT_USER: HKEY = HKEY(-2147483647 as _);
-pub const HKEY_LOCAL_MACHINE: HKEY = HKEY(-2147483646 as _);
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct HLOCAL(pub *mut core::ffi::c_void);
+pub type HANDLE = *mut core::ffi::c_void;
+pub type HKEY = *mut core::ffi::c_void;
+pub const HKEY_CURRENT_USER: HKEY = -2147483647 as _;
+pub const HKEY_LOCAL_MACHINE: HKEY = -2147483646 as _;
+pub type HLOCAL = *mut core::ffi::c_void;
 windows_core::imp::define_interface!(
     IClassFactory,
     IClassFactory_Vtbl,
@@ -486,20 +460,22 @@ windows_core::imp::define_interface!(
 );
 windows_core::imp::interface_hierarchy!(IClassFactory, windows_core::IUnknown);
 impl IClassFactory {
-    pub unsafe fn CreateInstance<P0, T>(&self, punkouter: P0) -> windows_core::Result<T>
+    pub unsafe fn CreateInstance<P0>(
+        &self,
+        punkouter: P0,
+        riid: *mut windows_core::GUID,
+        ppvobject: *mut *mut core::ffi::c_void,
+    ) -> windows_core::HRESULT
     where
         P0: windows_core::Param<windows_core::IUnknown>,
-        T: windows_core::Interface,
     {
-        let mut result__ = core::ptr::null_mut();
         unsafe {
             (windows_core::Interface::vtable(self).CreateInstance)(
                 windows_core::Interface::as_raw(self),
                 punkouter.param().abi(),
-                &T::IID,
-                &mut result__,
+                riid,
+                ppvobject as _,
             )
-            .and_then(|| windows_core::imp::Type::from_abi(result__))
         }
     }
     pub unsafe fn LockServer(&self, flock: bool) -> windows_core::HRESULT {
@@ -517,7 +493,7 @@ pub struct IClassFactory_Vtbl {
     pub CreateInstance: unsafe extern "system" fn(
         *mut core::ffi::c_void,
         *mut core::ffi::c_void,
-        *const windows_core::GUID,
+        *mut windows_core::GUID,
         *mut *mut core::ffi::c_void,
     ) -> windows_core::HRESULT,
     pub LockServer: unsafe extern "system" fn(
@@ -529,10 +505,10 @@ pub trait IClassFactory_Impl: windows_core::IUnknownImpl {
     fn CreateInstance(
         &self,
         punkouter: windows_core::Ref<windows_core::IUnknown>,
-        riid: *const windows_core::GUID,
+        riid: *mut windows_core::GUID,
         ppvobject: *mut *mut core::ffi::c_void,
-    ) -> windows_core::Result<()>;
-    fn LockServer(&self, flock: windows_core::BOOL) -> windows_core::Result<()>;
+    ) -> windows_core::HRESULT;
+    fn LockServer(&self, flock: windows_core::BOOL) -> windows_core::HRESULT;
 }
 impl IClassFactory_Vtbl {
     pub const fn new<Identity: IClassFactory_Impl, const OFFSET: isize>() -> Self {
@@ -542,7 +518,7 @@ impl IClassFactory_Vtbl {
         >(
             this: *mut core::ffi::c_void,
             punkouter: *mut core::ffi::c_void,
-            riid: *const windows_core::GUID,
+            riid: *mut windows_core::GUID,
             ppvobject: *mut *mut core::ffi::c_void,
         ) -> windows_core::HRESULT {
             unsafe {
@@ -554,7 +530,6 @@ impl IClassFactory_Vtbl {
                     core::mem::transmute_copy(&riid),
                     core::mem::transmute_copy(&ppvobject),
                 )
-                .into()
             }
         }
         unsafe extern "system" fn LockServer<Identity: IClassFactory_Impl, const OFFSET: isize>(
@@ -564,7 +539,7 @@ impl IClassFactory_Vtbl {
             unsafe {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                IClassFactory_Impl::LockServer(this, core::mem::transmute_copy(&flock)).into()
+                IClassFactory_Impl::LockServer(this, core::mem::transmute_copy(&flock))
             }
         }
         Self {
@@ -579,7 +554,7 @@ impl IClassFactory_Vtbl {
 }
 impl windows_core::RuntimeName for IClassFactory {}
 pub const INFINITE: u32 = 4294967295;
-pub const INVALID_HANDLE_VALUE: HANDLE = HANDLE(-1 as _);
+pub const INVALID_HANDLE_VALUE: HANDLE = -1 as _;
 windows_core::imp::define_interface!(
     IPropertyBag,
     IPropertyBag_Vtbl,
@@ -600,14 +575,15 @@ windows_core::imp::define_interface!(
 );
 windows_core::imp::interface_hierarchy!(IWTSListener, windows_core::IUnknown);
 impl IWTSListener {
-    pub unsafe fn GetConfiguration(&self) -> windows_core::Result<IPropertyBag> {
+    pub unsafe fn GetConfiguration(
+        &self,
+        pppropertybag: *mut Option<IPropertyBag>,
+    ) -> windows_core::HRESULT {
         unsafe {
-            let mut result__ = core::mem::zeroed();
             (windows_core::Interface::vtable(self).GetConfiguration)(
                 windows_core::Interface::as_raw(self),
-                &mut result__,
+                pppropertybag as _,
             )
-            .and_then(|| windows_core::imp::Type::from_abi(result__))
         }
     }
 }
@@ -620,7 +596,10 @@ pub struct IWTSListener_Vtbl {
     ) -> windows_core::HRESULT,
 }
 pub trait IWTSListener_Impl: windows_core::IUnknownImpl {
-    fn GetConfiguration(&self) -> windows_core::Result<IPropertyBag>;
+    fn GetConfiguration(
+        &self,
+        pppropertybag: windows_core::OutRef<IPropertyBag>,
+    ) -> windows_core::HRESULT;
 }
 impl IWTSListener_Vtbl {
     pub const fn new<Identity: IWTSListener_Impl, const OFFSET: isize>() -> Self {
@@ -634,13 +613,7 @@ impl IWTSListener_Vtbl {
             unsafe {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                match IWTSListener_Impl::GetConfiguration(this) {
-                    Ok(ok__) => {
-                        pppropertybag.write(core::mem::transmute(ok__));
-                        windows_core::HRESULT(0)
-                    }
-                    Err(err) => err.into(),
-                }
+                IWTSListener_Impl::GetConfiguration(this, core::mem::transmute_copy(&pppropertybag))
             }
         }
         Self {
@@ -676,7 +649,7 @@ impl IWTSListenerCallback {
                 pchannel.param().abi(),
                 core::mem::transmute_copy(data),
                 pbaccept as _,
-                core::mem::transmute(ppcallback),
+                ppcallback as _,
             )
         }
     }
@@ -699,7 +672,7 @@ pub trait IWTSListenerCallback_Impl: windows_core::IUnknownImpl {
         data: &windows_core::BSTR,
         pbaccept: *mut windows_core::BOOL,
         ppcallback: windows_core::OutRef<IWTSVirtualChannelCallback>,
-    ) -> windows_core::Result<()>;
+    ) -> windows_core::HRESULT;
 }
 impl IWTSListenerCallback_Vtbl {
     pub const fn new<Identity: IWTSListenerCallback_Impl, const OFFSET: isize>() -> Self {
@@ -719,11 +692,10 @@ impl IWTSListenerCallback_Vtbl {
                 IWTSListenerCallback_Impl::OnNewChannelConnection(
                     this,
                     core::mem::transmute_copy(&pchannel),
-                    core::mem::transmute(&data),
+                    &*(&raw const data).cast(),
                     core::mem::transmute_copy(&pbaccept),
                     core::mem::transmute_copy(&ppcallback),
                 )
-                .into()
             }
         }
         Self {
@@ -791,10 +763,10 @@ pub trait IWTSPlugin_Impl: windows_core::IUnknownImpl {
     fn Initialize(
         &self,
         pchannelmgr: windows_core::Ref<IWTSVirtualChannelManager>,
-    ) -> windows_core::Result<()>;
-    fn Connected(&self) -> windows_core::Result<()>;
-    fn Disconnected(&self, dwdisconnectcode: u32) -> windows_core::Result<()>;
-    fn Terminated(&self) -> windows_core::Result<()>;
+    ) -> windows_core::HRESULT;
+    fn Connected(&self) -> windows_core::HRESULT;
+    fn Disconnected(&self, dwdisconnectcode: u32) -> windows_core::HRESULT;
+    fn Terminated(&self) -> windows_core::HRESULT;
 }
 impl IWTSPlugin_Vtbl {
     pub const fn new<Identity: IWTSPlugin_Impl, const OFFSET: isize>() -> Self {
@@ -805,7 +777,7 @@ impl IWTSPlugin_Vtbl {
             unsafe {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                IWTSPlugin_Impl::Initialize(this, core::mem::transmute_copy(&pchannelmgr)).into()
+                IWTSPlugin_Impl::Initialize(this, core::mem::transmute_copy(&pchannelmgr))
             }
         }
         unsafe extern "system" fn Connected<Identity: IWTSPlugin_Impl, const OFFSET: isize>(
@@ -814,7 +786,7 @@ impl IWTSPlugin_Vtbl {
             unsafe {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                IWTSPlugin_Impl::Connected(this).into()
+                IWTSPlugin_Impl::Connected(this)
             }
         }
         unsafe extern "system" fn Disconnected<Identity: IWTSPlugin_Impl, const OFFSET: isize>(
@@ -825,7 +797,6 @@ impl IWTSPlugin_Vtbl {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
                 IWTSPlugin_Impl::Disconnected(this, core::mem::transmute_copy(&dwdisconnectcode))
-                    .into()
             }
         }
         unsafe extern "system" fn Terminated<Identity: IWTSPlugin_Impl, const OFFSET: isize>(
@@ -834,7 +805,7 @@ impl IWTSPlugin_Vtbl {
             unsafe {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                IWTSPlugin_Impl::Terminated(this).into()
+                IWTSPlugin_Impl::Terminated(this)
             }
         }
         Self {
@@ -857,15 +828,20 @@ windows_core::imp::define_interface!(
 );
 windows_core::imp::interface_hierarchy!(IWTSVirtualChannel, windows_core::IUnknown);
 impl IWTSVirtualChannel {
-    pub unsafe fn Write<P2>(&self, pbuffer: &[u8], preserved: P2) -> windows_core::HRESULT
+    pub unsafe fn Write<P2>(
+        &self,
+        cbsize: u32,
+        pbuffer: *mut u8,
+        preserved: P2,
+    ) -> windows_core::HRESULT
     where
         P2: windows_core::Param<windows_core::IUnknown>,
     {
         unsafe {
             (windows_core::Interface::vtable(self).Write)(
                 windows_core::Interface::as_raw(self),
-                pbuffer.len().try_into().unwrap(),
-                pbuffer.as_ptr(),
+                cbsize,
+                pbuffer,
                 preserved.param().abi(),
             )
         }
@@ -882,7 +858,7 @@ pub struct IWTSVirtualChannel_Vtbl {
     pub Write: unsafe extern "system" fn(
         *mut core::ffi::c_void,
         u32,
-        *const u8,
+        *mut u8,
         *mut core::ffi::c_void,
     ) -> windows_core::HRESULT,
     pub Close: unsafe extern "system" fn(*mut core::ffi::c_void) -> windows_core::HRESULT,
@@ -891,17 +867,17 @@ pub trait IWTSVirtualChannel_Impl: windows_core::IUnknownImpl {
     fn Write(
         &self,
         cbsize: u32,
-        pbuffer: *const u8,
+        pbuffer: *mut u8,
         preserved: windows_core::Ref<windows_core::IUnknown>,
-    ) -> windows_core::Result<()>;
-    fn Close(&self) -> windows_core::Result<()>;
+    ) -> windows_core::HRESULT;
+    fn Close(&self) -> windows_core::HRESULT;
 }
 impl IWTSVirtualChannel_Vtbl {
     pub const fn new<Identity: IWTSVirtualChannel_Impl, const OFFSET: isize>() -> Self {
         unsafe extern "system" fn Write<Identity: IWTSVirtualChannel_Impl, const OFFSET: isize>(
             this: *mut core::ffi::c_void,
             cbsize: u32,
-            pbuffer: *const u8,
+            pbuffer: *mut u8,
             preserved: *mut core::ffi::c_void,
         ) -> windows_core::HRESULT {
             unsafe {
@@ -913,7 +889,6 @@ impl IWTSVirtualChannel_Vtbl {
                     core::mem::transmute_copy(&pbuffer),
                     core::mem::transmute_copy(&preserved),
                 )
-                .into()
             }
         }
         unsafe extern "system" fn Close<Identity: IWTSVirtualChannel_Impl, const OFFSET: isize>(
@@ -922,7 +897,7 @@ impl IWTSVirtualChannel_Vtbl {
             unsafe {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                IWTSVirtualChannel_Impl::Close(this).into()
+                IWTSVirtualChannel_Impl::Close(this)
             }
         }
         Self {
@@ -943,12 +918,12 @@ windows_core::imp::define_interface!(
 );
 windows_core::imp::interface_hierarchy!(IWTSVirtualChannelCallback, windows_core::IUnknown);
 impl IWTSVirtualChannelCallback {
-    pub unsafe fn OnDataReceived(&self, pbuffer: &[u8]) -> windows_core::HRESULT {
+    pub unsafe fn OnDataReceived(&self, cbsize: u32, pbuffer: *mut u8) -> windows_core::HRESULT {
         unsafe {
             (windows_core::Interface::vtable(self).OnDataReceived)(
                 windows_core::Interface::as_raw(self),
-                pbuffer.len().try_into().unwrap(),
-                pbuffer.as_ptr(),
+                cbsize,
+                pbuffer,
             )
         }
     }
@@ -962,12 +937,12 @@ impl IWTSVirtualChannelCallback {
 pub struct IWTSVirtualChannelCallback_Vtbl {
     pub base__: windows_core::IUnknown_Vtbl,
     pub OnDataReceived:
-        unsafe extern "system" fn(*mut core::ffi::c_void, u32, *const u8) -> windows_core::HRESULT,
+        unsafe extern "system" fn(*mut core::ffi::c_void, u32, *mut u8) -> windows_core::HRESULT,
     pub OnClose: unsafe extern "system" fn(*mut core::ffi::c_void) -> windows_core::HRESULT,
 }
 pub trait IWTSVirtualChannelCallback_Impl: windows_core::IUnknownImpl {
-    fn OnDataReceived(&self, cbsize: u32, pbuffer: *const u8) -> windows_core::Result<()>;
-    fn OnClose(&self) -> windows_core::Result<()>;
+    fn OnDataReceived(&self, cbsize: u32, pbuffer: *mut u8) -> windows_core::HRESULT;
+    fn OnClose(&self) -> windows_core::HRESULT;
 }
 impl IWTSVirtualChannelCallback_Vtbl {
     pub const fn new<Identity: IWTSVirtualChannelCallback_Impl, const OFFSET: isize>() -> Self {
@@ -977,7 +952,7 @@ impl IWTSVirtualChannelCallback_Vtbl {
         >(
             this: *mut core::ffi::c_void,
             cbsize: u32,
-            pbuffer: *const u8,
+            pbuffer: *mut u8,
         ) -> windows_core::HRESULT {
             unsafe {
                 let this: &Identity =
@@ -987,7 +962,6 @@ impl IWTSVirtualChannelCallback_Vtbl {
                     core::mem::transmute_copy(&cbsize),
                     core::mem::transmute_copy(&pbuffer),
                 )
-                .into()
             }
         }
         unsafe extern "system" fn OnClose<
@@ -999,7 +973,7 @@ impl IWTSVirtualChannelCallback_Vtbl {
             unsafe {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                IWTSVirtualChannelCallback_Impl::OnClose(this).into()
+                IWTSVirtualChannelCallback_Impl::OnClose(this)
             }
         }
         Self {
@@ -1020,26 +994,24 @@ windows_core::imp::define_interface!(
 );
 windows_core::imp::interface_hierarchy!(IWTSVirtualChannelManager, windows_core::IUnknown);
 impl IWTSVirtualChannelManager {
-    pub unsafe fn CreateListener<P0, P2>(
+    pub unsafe fn CreateListener<P2>(
         &self,
-        pszchannelname: P0,
+        pszchannelname: windows_core::PSTR,
         uflags: u32,
         plistenercallback: P2,
-    ) -> windows_core::Result<IWTSListener>
+        pplistener: *mut Option<IWTSListener>,
+    ) -> windows_core::HRESULT
     where
-        P0: windows_core::Param<windows_core::PCSTR>,
         P2: windows_core::Param<IWTSListenerCallback>,
     {
         unsafe {
-            let mut result__ = core::mem::zeroed();
             (windows_core::Interface::vtable(self).CreateListener)(
                 windows_core::Interface::as_raw(self),
-                pszchannelname.param().abi(),
+                pszchannelname,
                 uflags,
                 plistenercallback.param().abi(),
-                &mut result__,
+                pplistener as _,
             )
-            .and_then(|| windows_core::imp::Type::from_abi(result__))
         }
     }
 }
@@ -1048,7 +1020,7 @@ pub struct IWTSVirtualChannelManager_Vtbl {
     pub base__: windows_core::IUnknown_Vtbl,
     pub CreateListener: unsafe extern "system" fn(
         *mut core::ffi::c_void,
-        windows_core::PCSTR,
+        windows_core::PSTR,
         u32,
         *mut core::ffi::c_void,
         *mut *mut core::ffi::c_void,
@@ -1057,10 +1029,11 @@ pub struct IWTSVirtualChannelManager_Vtbl {
 pub trait IWTSVirtualChannelManager_Impl: windows_core::IUnknownImpl {
     fn CreateListener(
         &self,
-        pszchannelname: &windows_core::PCSTR,
+        pszchannelname: &windows_core::PSTR,
         uflags: u32,
         plistenercallback: windows_core::Ref<IWTSListenerCallback>,
-    ) -> windows_core::Result<IWTSListener>;
+        pplistener: windows_core::OutRef<IWTSListener>,
+    ) -> windows_core::HRESULT;
 }
 impl IWTSVirtualChannelManager_Vtbl {
     pub const fn new<Identity: IWTSVirtualChannelManager_Impl, const OFFSET: isize>() -> Self {
@@ -1069,7 +1042,7 @@ impl IWTSVirtualChannelManager_Vtbl {
             const OFFSET: isize,
         >(
             this: *mut core::ffi::c_void,
-            pszchannelname: windows_core::PCSTR,
+            pszchannelname: windows_core::PSTR,
             uflags: u32,
             plistenercallback: *mut core::ffi::c_void,
             pplistener: *mut *mut core::ffi::c_void,
@@ -1077,18 +1050,13 @@ impl IWTSVirtualChannelManager_Vtbl {
             unsafe {
                 let this: &Identity =
                     &*((this as *const *const ()).offset(OFFSET) as *const Identity);
-                match IWTSVirtualChannelManager_Impl::CreateListener(
+                IWTSVirtualChannelManager_Impl::CreateListener(
                     this,
-                    core::mem::transmute(&pszchannelname),
+                    &*(&raw const pszchannelname).cast(),
                     core::mem::transmute_copy(&uflags),
                     core::mem::transmute_copy(&plistenercallback),
-                ) {
-                    Ok(ok__) => {
-                        pplistener.write(core::mem::transmute(ok__));
-                        windows_core::HRESULT(0)
-                    }
-                    Err(err) => err.into(),
-                }
+                    core::mem::transmute_copy(&pplistener),
+                )
             }
         }
         Self {
@@ -1110,17 +1078,22 @@ pub struct LUID {
 }
 pub type OBJECT_SECURITY_INFORMATION = u32;
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OBJECT_TYPE_LIST {
     pub Level: u16,
     pub Sbz: u16,
     pub ObjectType: *mut windows_core::GUID,
 }
+impl Default for OBJECT_TYPE_LIST {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
 pub const OWNER_SECURITY_INFORMATION: OBJECT_SECURITY_INFORMATION = 1;
 pub type PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS = Option<
     unsafe extern "system" fn(
         hauthzclientcontext: AUTHZ_CLIENT_CONTEXT_HANDLE,
-        args: *const core::ffi::c_void,
+        args: *mut core::ffi::c_void,
         psidattrarray: *mut *mut SID_AND_ATTRIBUTES,
         psidcount: *mut u32,
         prestrictedsidattrarray: *mut *mut SID_AND_ATTRIBUTES,
@@ -1130,20 +1103,16 @@ pub type PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS = Option<
 pub type PFN_AUTHZ_DYNAMIC_ACCESS_CHECK = Option<
     unsafe extern "system" fn(
         hauthzclientcontext: AUTHZ_CLIENT_CONTEXT_HANDLE,
-        pace: *const ACE_HEADER,
-        pargs: *const core::ffi::c_void,
+        pace: *mut ACE_HEADER,
+        pargs: *mut core::ffi::c_void,
         pbaceapplicable: *mut windows_core::BOOL,
     ) -> windows_core::BOOL,
 >;
 pub type PFN_AUTHZ_FREE_DYNAMIC_GROUPS =
-    Option<unsafe extern "system" fn(psidattrarray: *const SID_AND_ATTRIBUTES)>;
+    Option<unsafe extern "system" fn(psidattrarray: *mut SID_AND_ATTRIBUTES)>;
 pub type PHANDLER_ROUTINE = Option<unsafe extern "system" fn(ctrltype: u32) -> windows_core::BOOL>;
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct PSECURITY_DESCRIPTOR(pub *mut core::ffi::c_void);
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct PSID(pub *mut core::ffi::c_void);
+pub type PSECURITY_DESCRIPTOR = *mut core::ffi::c_void;
+pub type PSID = *mut core::ffi::c_void;
 pub type REGCLS = i32;
 pub const REGCLS_MULTIPLEUSE: REGCLS = 1;
 pub const REGCLS_SUSPENDED: REGCLS = 4;
@@ -1155,20 +1124,31 @@ pub const REG_SZ: REG_VALUE_TYPE = 1;
 pub type REG_VALUE_TYPE = u32;
 pub const SDDL_REVISION_1: u32 = 1;
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SECURITY_ATTRIBUTES {
     pub nLength: u32,
     pub lpSecurityDescriptor: *mut core::ffi::c_void,
     pub bInheritHandle: windows_core::BOOL,
 }
+impl Default for SECURITY_ATTRIBUTES {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
 pub const SE_KERNEL_OBJECT: SE_OBJECT_TYPE = 6;
 pub type SE_OBJECT_TYPE = i32;
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SID_AND_ATTRIBUTES {
     pub Sid: PSID,
     pub Attributes: u32,
 }
+impl Default for SID_AND_ATTRIBUTES {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+pub const S_OK: windows_core::HRESULT = windows_core::HRESULT(0x0_u32 as _);
 pub type TOKEN_ACCESS_MASK = u32;
 pub type TOKEN_INFORMATION_CLASS = i32;
 pub const TOKEN_QUERY: TOKEN_ACCESS_MASK = 8;

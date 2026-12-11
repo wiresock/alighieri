@@ -506,7 +506,7 @@ tests. A second Windows/RDP session is required to complete them.
 Manual end-to-end procedure:
 
 1. On machine A, build all three binaries with
-   `cargo build --release --locked --features rdp --bins` (Rust 1.95 or
+   `cargo build --release --locked --features rdp --bins` (Rust 1.88 or
    newer). The commands below
    use the resulting checkout paths; extracted release archives can use their
    archive-root binaries directly.
