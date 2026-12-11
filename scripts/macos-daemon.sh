@@ -1094,6 +1094,7 @@ selftest() {
 set -eu
 db="${ALIGHIERI_DSCL_DB:?}"
 op="$2"
+if [ -n "${DIAG_TRACE:-}" ]; then echo "$(date +%s.%N) ${DIAG_NAME:-main} $op $*" >> "$DIAG_TRACE"; fi
 shift 2
 list_records() {
   kind="$1"; key="$2"
@@ -1689,6 +1690,8 @@ EOF
   [[ -d "$db/Users/_alighieri" ]] || fail "lock failure must not delete identity"
   rmdir "$INSTALL_LOCK_DIR"
 
+  local diag_i
+  for diag_i in $(seq 1 25); do
   # Two provisioners at the create boundary: one fails UniqueID assignment,
   # the other must still leave a complete identity.
   rm -rf "$db/Users/_alighieri" "$db/Groups/_alighieri"
@@ -1699,21 +1702,30 @@ EOF
   ALIGHIERI_DSCL_SLOW_CREATE=1
   export ALIGHIERI_DSCL_SLOW_CREATE
   rm -f "$tmp/p1.ok" "$tmp/p2.ok"
+  DIAG_TRACE="$tmp/trace.log"; export DIAG_TRACE; : >"$DIAG_TRACE"
   local p1_pid="" p2_pid=""
-  ( set -euo pipefail; provision; echo ok >"$tmp/p1.ok" ) &
+  ( DIAG_NAME=p1; export DIAG_NAME; set -euo pipefail; trap 'echo "$(date +%s.%N) p1 exit rc=$?" >>"$DIAG_TRACE"' EXIT; provision; echo ok >"$tmp/p1.ok" ) 2>"$tmp/p1.err" &
   p1_pid=$!
-  ( set -euo pipefail; provision; echo ok >"$tmp/p2.ok" ) &
+  ( DIAG_NAME=p2; export DIAG_NAME; set -euo pipefail; trap 'echo "$(date +%s.%N) p2 exit rc=$?" >>"$DIAG_TRACE"' EXIT; provision; echo ok >"$tmp/p2.ok" ) 2>"$tmp/p2.err" &
   p2_pid=$!
   wait "$p1_pid" || true
   wait "$p2_pid" || true
   unset ALIGHIERI_DSCL_FAIL_CREATE_ONCE ALIGHIERI_DSCL_SLOW_CREATE
-  [[ -d "$db/Users/_alighieri" && -d "$db/Groups/_alighieri" ]] \
-    || fail "concurrent provision must leave a complete identity"
+  if ! [[ -d "$db/Users/_alighieri" && -d "$db/Groups/_alighieri" ]]; then
+    echo "DIAG iter=$diag_i" >&2
+    ls -la "$db/Users" "$db/Groups" >&2 || true
+    printf '%s ' "$tmp"/* >&2; echo >&2
+    echo "--- p1.err" >&2; cat "$tmp/p1.err" >&2 || true
+    echo "--- p2.err" >&2; cat "$tmp/p2.err" >&2 || true
+    echo "--- trace" >&2; cat "$DIAG_TRACE" >&2 || true
+    fail "concurrent provision must leave a complete identity"
+  fi
   [[ -f "$tmp/p1.ok" || -f "$tmp/p2.ok" ]] \
     || fail "concurrent provision: both attempts failed"
   user_matches "$(read_prop "/Users/_alighieri" UniqueID)" "$(read_prop "/Groups/_alighieri" PrimaryGroupID)" \
     || fail "concurrent provision left a mismatched identity"
   reset_valid_identity
+  done
 
   # Homebrew-style writable ancestor must be refused.
   local brew="$tmp/usr/local"
