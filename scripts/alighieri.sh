@@ -6638,7 +6638,7 @@ run_selftest() {
         hardlink_utility_available() { :; }
         link_file_command() { command ln -- "$1" "$2"; }
         # Invoked indirectly by journal_binary_commit_intent.
-        # shellcheck disable=SC2317
+        # shellcheck disable=SC2317,SC2329
         binary_witness_link_command() { command ln -- "$1" "$2"; }
         rename_noreplace_file_command() {
             [ ! -e "$2" ] && [ ! -L "$2" ] || return 1
@@ -7461,7 +7461,7 @@ run_selftest() {
         hardlink_utility_available() { :; }
         link_file_command() { command ln -- "$1" "$2"; }
         # Invoked indirectly by journal_binary_commit_intent.
-        # shellcheck disable=SC2317
+        # shellcheck disable=SC2317,SC2329
         binary_witness_link_command() {
             printf 'binary-witness|' >>"$calls"
             command ln -- "$1" "$2"
