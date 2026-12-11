@@ -561,6 +561,12 @@ lock_service_account() {
   dscl_cmd . -delete "/Users/${ACCOUNT}" PasswordPolicyOptions >/dev/null 2>&1 || true
 }
 
+diag_log() {
+  if [[ -n "${DIAG_TRACE:-}" ]]; then
+    echo "$EPOCHREALTIME ${DIAG_NAME:-main} $*" >>"$DIAG_TRACE"
+  fi
+}
+
 install_lock_dir() {
   if [[ -n "${INSTALL_LOCK_DIR:-}" ]]; then
     printf '%s\n' "$INSTALL_LOCK_DIR"
@@ -588,6 +594,7 @@ acquire_install_lock() {
     INSTALL_LOCK_DEPTH=$((INSTALL_LOCK_DEPTH + 1))
     return 0
   fi
+  diag_log "acquire-start depth=$INSTALL_LOCK_DEPTH dir_exists=$([[ -d "$dir" ]] && echo y || echo n)"
   while ! mkdir "$dir" 2>/dev/null; do
     n=$((n + 1))
     if (( n >= max )); then
@@ -596,10 +603,12 @@ acquire_install_lock() {
     sleep "${INSTALL_LOCK_SLEEP:-${PROVISION_LOCK_SLEEP:-0.05}}"
   done
   INSTALL_LOCK_DEPTH=1
+  diag_log "acquire-ok bashpid=$BASHPID n=$n"
 }
 
 release_install_lock() {
   (( INSTALL_LOCK_DEPTH > 0 )) || return 0
+  diag_log "release depth=$INSTALL_LOCK_DEPTH bashpid=$BASHPID"
   INSTALL_LOCK_DEPTH=$((INSTALL_LOCK_DEPTH - 1))
   if (( INSTALL_LOCK_DEPTH == 0 )); then
     rmdir "$(install_lock_dir)" 2>/dev/null || true
@@ -658,6 +667,7 @@ provision() {
     # Invoked by the EXIT trap; shellcheck cannot see trap dispatch.
     # shellcheck disable=SC2317,SC2329
     rollback() {
+      diag_log "rollback lock_held=$lock_held created_user=$created_user bashpid=$BASHPID"
       # Delete records this invocation uniquely created, even if UniqueID/GID
       # assignment never succeeded. created_* is not set merely because
       # dscl -create returned success against an existing record.
@@ -1691,6 +1701,7 @@ EOF
   rmdir "$INSTALL_LOCK_DIR"
 
   local diag_i
+  DIAG_TRACE="$tmp/trace.log"; export DIAG_TRACE
   for diag_i in $(seq 1 25); do
   # Two provisioners at the create boundary: one fails UniqueID assignment,
   # the other must still leave a complete identity.
@@ -1703,6 +1714,7 @@ EOF
   export ALIGHIERI_DSCL_SLOW_CREATE
   rm -f "$tmp/p1.ok" "$tmp/p2.ok"
   DIAG_TRACE="$tmp/trace.log"; export DIAG_TRACE; : >"$DIAG_TRACE"
+  diag_log "parent-iter depth=$INSTALL_LOCK_DEPTH"
   local p1_pid="" p2_pid=""
   ( DIAG_NAME=p1; export DIAG_NAME; set -euo pipefail; trap 'echo "$(date +%s.%N) p1 exit rc=$?" >>"$DIAG_TRACE"' EXIT; provision; echo ok >"$tmp/p1.ok" ) 2>"$tmp/p1.err" &
   p1_pid=$!
