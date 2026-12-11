@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
-use windows_core::{Error as WindowsError, PCSTR, PSTR};
+use windows_core::{Error as WindowsError, PSTR};
 
 use crate::rdp::mux::{self, AgentPolicy};
 
@@ -388,16 +388,18 @@ fn drain_outbound_batch(
 }
 
 fn open_channel() -> io::Result<HANDLE> {
-    // SAFETY: channel name is static ASCII with a trailing NUL. The returned
-    // handle never leaves the single owner actor thread.
+    let mut name = CHANNEL_NAME_NUL.to_vec();
+    // SAFETY: `name` is a live ASCII copy of the channel name with a trailing
+    // NUL that the call only reads. The returned handle never leaves the single
+    // owner actor thread.
     let channel = unsafe {
         WTSVirtualChannelOpenEx(
             WTS_CURRENT_SESSION,
-            PCSTR(CHANNEL_NAME_NUL.as_ptr()),
+            PSTR(name.as_mut_ptr()),
             WTS_CHANNEL_OPTION_DYNAMIC,
         )
     };
-    if channel.0.is_null() || channel == INVALID_HANDLE_VALUE {
+    if channel.is_null() || channel == INVALID_HANDLE_VALUE {
         Err(windows_error(WindowsError::from_thread()))
     } else {
         Ok(channel)
@@ -407,11 +409,21 @@ fn open_channel() -> io::Result<HANDLE> {
 fn write_channel(channel: HANDLE, data: &[u8]) -> io::Result<()> {
     for chunk in data.chunks(DVC_WRITE_CHUNK) {
         let mut written = 0u32;
-        // SAFETY: the actor exclusively owns `channel`; WTS copies the live
-        // chunk before returning and initializes `written`.
-        unsafe { WTSVirtualChannelWrite(channel, chunk, &mut written) }
-            .ok()
-            .map_err(windows_error)?;
+        // A chunk is at most DVC_WRITE_CHUNK bytes, so it fits in u32.
+        let length = chunk.len() as u32;
+        // SAFETY: the actor exclusively owns `channel`; WTS only reads the live
+        // chunk (an input buffer, despite the mutable pointer type), copies it
+        // before returning, and initializes `written`.
+        unsafe {
+            WTSVirtualChannelWrite(
+                channel,
+                PSTR(chunk.as_ptr().cast_mut()),
+                length,
+                &mut written,
+            )
+        }
+        .ok()
+        .map_err(windows_error)?;
         if written as usize != chunk.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,

@@ -2,6 +2,7 @@ Windows.Win32.Foundation.CLASS_E_NOAGGREGATION
 Windows.Win32.Foundation.CloseHandle
 Windows.Win32.Foundation.E_INVALIDARG
 Windows.Win32.Foundation.E_OUTOFMEMORY
+Windows.Win32.Foundation.E_POINTER
 Windows.Win32.Foundation.ERROR_BROKEN_PIPE
 Windows.Win32.Foundation.ERROR_FILE_NOT_FOUND
 Windows.Win32.Foundation.ERROR_INSUFFICIENT_BUFFER
@@ -16,6 +17,7 @@ Windows.Win32.Foundation.HLOCAL
 Windows.Win32.Foundation.INVALID_HANDLE_VALUE
 Windows.Win32.Foundation.LocalFree
 Windows.Win32.Foundation.LUID
+Windows.Win32.Foundation.S_OK
 Windows.Win32.Security.Authorization.AuthzAccessCheck
 Windows.Win32.Security.Authorization.AuthzFreeContext
 Windows.Win32.Security.Authorization.AuthzFreeResourceManager

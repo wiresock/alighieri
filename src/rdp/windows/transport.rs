@@ -11,11 +11,13 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 use windows_core::AgileReference;
 use windows_core::{
-    implement, Error, IUnknown, IUnknownImpl, Interface, OutRef, Ref, BOOL, BSTR, GUID, PCSTR,
-    PCWSTR,
+    implement, Error, IUnknown, IUnknownImpl, Interface, OutRef, Ref, BOOL, BSTR, GUID, HRESULT,
+    PSTR,
 };
 
-use super::bindings::{CloseHandle, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_OUTOFMEMORY, HANDLE};
+use super::bindings::{
+    CloseHandle, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, HANDLE, S_OK,
+};
 use super::bindings::{
     CoInitializeEx, CoRegisterClassObject, CoResumeClassObjects, CoRevokeClassObject,
     CoUninitialize, IClassFactory, IClassFactory_Impl, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED,
@@ -46,7 +48,7 @@ const FALSE: BOOL = BOOL(0);
 static SHUTDOWN_EVENT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 fn shutdown_handle() -> HANDLE {
-    HANDLE(SHUTDOWN_EVENT.load(Ordering::Acquire))
+    SHUTDOWN_EVENT.load(Ordering::Acquire)
 }
 
 unsafe extern "system" fn console_handler(control: u32) -> BOOL {
@@ -55,7 +57,7 @@ unsafe extern "system" fn console_handler(control: u32) -> BOOL {
         CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT
     ) {
         let event = shutdown_handle();
-        if !event.0.is_null() {
+        if !event.is_null() {
             // SAFETY: `run_com_server` publishes a live manual-reset event until
             // after the handler is removed.
             unsafe {
@@ -188,15 +190,19 @@ fn spawn_channel_writer(
 
             let result = channel.resolve().and_then(|resolved| {
                 let writes = (|| -> windows_core::Result<()> {
-                    while let Some(data) = outbound.blocking_recv() {
-                        for chunk in data.chunks(DVC_WRITE_CHUNK) {
+                    while let Some(mut data) = outbound.blocking_recv() {
+                        for chunk in data.chunks_mut(DVC_WRITE_CHUNK) {
                             if session.is_closed() {
                                 return Ok(());
                             }
+                            // A chunk is at most DVC_WRITE_CHUNK bytes, so it fits in u32.
+                            let size = chunk.len() as u32;
                             // SAFETY: the resolved proxy is used only in this initialized
-                            // apartment and `Write` copies the live slice before returning.
+                            // apartment and `Write` copies the live chunk before returning.
                             unsafe {
-                                resolved.Write(chunk, None::<&IUnknown>).ok()?;
+                                resolved
+                                    .Write(size, chunk.as_mut_ptr(), None::<&IUnknown>)
+                                    .ok()?;
                             }
                         }
                     }
@@ -308,10 +314,13 @@ where
     }
 }
 
+// COM implementations must be `Send + Sync`, which raw interface pointers are
+// not; the mstsc proxies retained for the plugin lifetime are held through
+// agile references instead.
 #[implement(IWTSPlugin, IWTSListenerCallback)]
 struct RdpPlugin {
-    listener: Mutex<Option<IWTSListener>>,
-    manager: Mutex<Option<IWTSVirtualChannelManager>>,
+    listener: Mutex<Option<AgileReference<IWTSListener>>>,
+    manager: Mutex<Option<AgileReference<IWTSVirtualChannelManager>>>,
     session: Mutex<Option<Weak<SessionBridge>>>,
     hub: Arc<BridgeHub>,
 }
@@ -367,8 +376,8 @@ impl Drop for RdpPlugin {
     }
 }
 
-impl IWTSPlugin_Impl for RdpPlugin_Impl {
-    fn Initialize(
+impl RdpPlugin_Impl {
+    fn initialize(
         &self,
         channel_manager: Ref<'_, IWTSVirtualChannelManager>,
     ) -> windows_core::Result<()> {
@@ -378,10 +387,17 @@ impl IWTSPlugin_Impl for RdpPlugin_Impl {
         // The `implement` declaration above advertises IWTSListenerCallback, so
         // this conversion is checked at compile time and cannot fail.
         let callback: IWTSListenerCallback = self.to_interface();
-        // SAFETY: CHANNEL_NAME_NUL is static, ASCII, and NUL-terminated; callback
-        // and listener COM references are retained for the plugin lifetime.
-        let listener =
-            unsafe { manager.CreateListener(PCSTR(CHANNEL_NAME_NUL.as_ptr()), 0, &callback)? };
+        // `CreateListener` only reads the NUL-terminated name; a local copy
+        // supplies the mutable pointer its generated signature asks for.
+        let mut name = CHANNEL_NAME_NUL.to_vec();
+        let mut listener = None;
+        // SAFETY: `name` is ASCII, NUL-terminated and live for the call, and
+        // `listener` is a valid out slot that receives an owned reference.
+        unsafe { manager.CreateListener(PSTR(name.as_mut_ptr()), 0, &callback, &mut listener) }
+            .ok()?;
+        let listener = listener.ok_or_else(|| Error::new(E_POINTER, "null DVC listener"))?;
+        let listener = AgileReference::new(&listener)?;
+        let manager = AgileReference::new(manager)?;
         *self
             .listener
             .lock()
@@ -389,8 +405,7 @@ impl IWTSPlugin_Impl for RdpPlugin_Impl {
         *self
             .manager
             .lock()
-            .map_err(|_| Error::new(E_OUTOFMEMORY, "manager lock poisoned"))? =
-            Some(manager.clone());
+            .map_err(|_| Error::new(E_OUTOFMEMORY, "manager lock poisoned"))? = Some(manager);
         info!(
             channel = CHANNEL_NAME,
             "registered RDP Dynamic Virtual Channel listener"
@@ -398,35 +413,9 @@ impl IWTSPlugin_Impl for RdpPlugin_Impl {
         Ok(())
     }
 
-    fn Connected(&self) -> windows_core::Result<()> {
-        info!("mstsc connected");
-        Ok(())
-    }
-
-    fn Disconnected(&self, disconnect_code: u32) -> windows_core::Result<()> {
-        info!(disconnect_code, "mstsc disconnected");
-        self.close_owned_session();
-        Ok(())
-    }
-
-    fn Terminated(&self) -> windows_core::Result<()> {
-        self.close_owned_session();
-        if let Ok(mut listener) = self.listener.lock() {
-            *listener = None;
-        }
-        if let Ok(mut manager) = self.manager.lock() {
-            *manager = None;
-        }
-        info!("RDP DVC plugin terminated");
-        Ok(())
-    }
-}
-
-impl IWTSListenerCallback_Impl for RdpPlugin_Impl {
-    fn OnNewChannelConnection(
+    fn new_channel_connection(
         &self,
         channel: Ref<'_, IWTSVirtualChannel>,
-        _data: &BSTR,
         accept: *mut BOOL,
         callback: OutRef<'_, IWTSVirtualChannelCallback>,
     ) -> windows_core::Result<()> {
@@ -459,6 +448,51 @@ impl IWTSListenerCallback_Impl for RdpPlugin_Impl {
     }
 }
 
+// The generated implementation traits return the raw HRESULT. Fallible bodies
+// keep `windows_core::Result` and convert at the trait boundary, exactly as the
+// previous generated vtable shims did.
+impl IWTSPlugin_Impl for RdpPlugin_Impl {
+    fn Initialize(&self, channel_manager: Ref<'_, IWTSVirtualChannelManager>) -> HRESULT {
+        self.initialize(channel_manager).into()
+    }
+
+    fn Connected(&self) -> HRESULT {
+        info!("mstsc connected");
+        S_OK
+    }
+
+    fn Disconnected(&self, disconnect_code: u32) -> HRESULT {
+        info!(disconnect_code, "mstsc disconnected");
+        self.close_owned_session();
+        S_OK
+    }
+
+    fn Terminated(&self) -> HRESULT {
+        self.close_owned_session();
+        if let Ok(mut listener) = self.listener.lock() {
+            *listener = None;
+        }
+        if let Ok(mut manager) = self.manager.lock() {
+            *manager = None;
+        }
+        info!("RDP DVC plugin terminated");
+        S_OK
+    }
+}
+
+impl IWTSListenerCallback_Impl for RdpPlugin_Impl {
+    fn OnNewChannelConnection(
+        &self,
+        channel: Ref<'_, IWTSVirtualChannel>,
+        _data: &BSTR,
+        accept: *mut BOOL,
+        callback: OutRef<'_, IWTSVirtualChannelCallback>,
+    ) -> HRESULT {
+        self.new_channel_connection(channel, accept, callback)
+            .into()
+    }
+}
+
 #[implement(IWTSVirtualChannelCallback)]
 struct RdpChannelCallback {
     session: Arc<SessionBridge>,
@@ -472,8 +506,8 @@ impl Drop for RdpChannelCallback {
     }
 }
 
-impl IWTSVirtualChannelCallback_Impl for RdpChannelCallback_Impl {
-    fn OnDataReceived(&self, size: u32, buffer: *const u8) -> windows_core::Result<()> {
+impl RdpChannelCallback {
+    fn data_received(&self, size: u32, buffer: *const u8) -> windows_core::Result<()> {
         if size == 0 {
             return Ok(());
         }
@@ -486,13 +520,20 @@ impl IWTSVirtualChannelCallback_Impl for RdpChannelCallback_Impl {
         let data = unsafe { std::slice::from_raw_parts(buffer, size as usize) };
         self.session.on_data(data)
     }
+}
 
-    fn OnClose(&self) -> windows_core::Result<()> {
+impl IWTSVirtualChannelCallback_Impl for RdpChannelCallback_Impl {
+    fn OnDataReceived(&self, size: u32, buffer: *mut u8) -> HRESULT {
+        // The buffer is input-only (`const` in the SDK); it is only read.
+        self.data_received(size, buffer.cast_const()).into()
+    }
+
+    fn OnClose(&self) -> HRESULT {
         // Keep teardown out of the callback: signaling lets the dedicated COM
         // writer serialize the final Close and all proxy release operations.
         self.session.close();
         info!(channel = CHANNEL_NAME, "RDP Dynamic Virtual Channel closed");
-        Ok(())
+        S_OK
     }
 }
 
@@ -501,8 +542,8 @@ struct ClassFactory {
     hub: Arc<BridgeHub>,
 }
 
-impl IClassFactory_Impl for ClassFactory_Impl {
-    fn CreateInstance(
+impl ClassFactory {
+    fn create_instance(
         &self,
         outer: Ref<'_, IUnknown>,
         iid: *const GUID,
@@ -528,9 +569,21 @@ impl IClassFactory_Impl for ClassFactory_Impl {
             plugin.query(&*iid, object).ok()
         }
     }
+}
 
-    fn LockServer(&self, _lock: BOOL) -> windows_core::Result<()> {
-        Ok(())
+impl IClassFactory_Impl for ClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        outer: Ref<'_, IUnknown>,
+        iid: *mut GUID,
+        object: *mut *mut c_void,
+    ) -> HRESULT {
+        // The interface id is input-only (`REFIID`); it is only read.
+        self.create_instance(outer, iid.cast_const(), object).into()
+    }
+
+    fn LockServer(&self, _lock: BOOL) -> HRESULT {
+        S_OK
     }
 }
 
@@ -544,14 +597,14 @@ fn run_com_server() -> windows_core::Result<()> {
     // SAFETY: all COM/event registrations are balanced on this same main thread.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED as u32).ok()?;
-        let event = CreateEventW(None, true, false, PCWSTR::null());
-        if event.0.is_null() {
+        let event = CreateEventW(None, true, false, None);
+        if event.is_null() {
             // Capture the thread's last error before CoUninitialize can reset it.
             let error = Error::from_thread();
             CoUninitialize();
             return Err(error);
         }
-        SHUTDOWN_EVENT.store(event.0, Ordering::Release);
+        SHUTDOWN_EVENT.store(event, Ordering::Release);
         if let Err(error) = SetConsoleCtrlHandler(Some(console_handler), true).ok() {
             SHUTDOWN_EVENT.store(ptr::null_mut(), Ordering::Release);
             let _ = CloseHandle(event);
@@ -561,22 +614,26 @@ fn run_com_server() -> windows_core::Result<()> {
 
         let hub = Arc::new(BridgeHub::default());
         let factory: IClassFactory = ClassFactory { hub: hub.clone() }.into();
-        let cookie = match CoRegisterClassObject(
-            &PLUGIN_CLSID,
+        // COM only reads the class id; the local copy supplies the mutable
+        // pointer the generated signature asks for.
+        let mut clsid = PLUGIN_CLSID;
+        let mut cookie = 0;
+        if let Err(error) = CoRegisterClassObject(
+            &mut clsid,
             &factory,
             CLSCTX_LOCAL_SERVER,
             (REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED) as u32,
-        ) {
-            Ok(cookie) => cookie,
-            Err(error) => {
-                drop(factory);
-                let _ = SetConsoleCtrlHandler(Some(console_handler), false);
-                SHUTDOWN_EVENT.store(ptr::null_mut(), Ordering::Release);
-                let _ = CloseHandle(event);
-                CoUninitialize();
-                return Err(error);
-            }
-        };
+            &mut cookie,
+        )
+        .ok()
+        {
+            drop(factory);
+            let _ = SetConsoleCtrlHandler(Some(console_handler), false);
+            SHUTDOWN_EVENT.store(ptr::null_mut(), Ordering::Release);
+            let _ = CloseHandle(event);
+            CoUninitialize();
+            return Err(error);
+        }
         if let Err(error) = CoResumeClassObjects().ok() {
             let _ = CoRevokeClassObject(cookie);
             drop(factory);

@@ -27,7 +27,10 @@ fn main() {
         path_str(&output),
         "--filter-file",
         FILTER,
-        "--flat",
+        // windows-bindgen 0.101 made flat output the default and switched the
+        // default style to minimal; `--full` keeps the COM implementation
+        // traits and higher-level wrappers the transport relies on.
+        "--full",
     ]);
 
     let generated = fs::read_to_string(&output).expect("read generated bindings");

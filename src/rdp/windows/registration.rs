@@ -4,8 +4,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::ptr;
 
-use windows_core::{PCWSTR, PWSTR};
+use windows_core::PWSTR;
 
 use super::bindings::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -85,16 +86,17 @@ fn root(machine_wide: bool) -> HKEY {
 }
 
 fn create_key(root: HKEY, path: &str) -> io::Result<RegistryKey> {
-    let path = wide(path);
-    let mut key = HKEY::default();
-    // SAFETY: all pointers refer to live, NUL-terminated buffers for the call;
-    // `key` is initialized by Windows only on success and then RAII-owned.
+    let mut path = wide(path);
+    let mut key: HKEY = ptr::null_mut();
+    // SAFETY: all pointers refer to live, NUL-terminated buffers that the call
+    // only reads; `key` is initialized by Windows only on success and then
+    // RAII-owned.
     let status = unsafe {
         RegCreateKeyExW(
             root,
-            PCWSTR(path.as_ptr()),
+            PWSTR(path.as_mut_ptr()),
             None,
-            PWSTR::null(),
+            None,
             REG_OPTION_NON_VOLATILE,
             KEY_WRITE,
             None,
@@ -107,30 +109,34 @@ fn create_key(root: HKEY, path: &str) -> io::Result<RegistryKey> {
 }
 
 fn set_string(key: &RegistryKey, name: Option<&str>, value: &OsStr) -> io::Result<()> {
-    let name = name.map(wide);
-    let value: Vec<u16> = value.encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: u16 data is deliberately viewed as bytes for REG_SZ and remains
-    // alive for the call. The optional name is NUL terminated when present.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len() * size_of::<u16>())
-    };
+    let mut name = name.map(wide);
+    let mut value: Vec<u16> = value.encode_wide().chain(std::iter::once(0)).collect();
+    let size = u32::try_from(value.len() * size_of::<u16>()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "registry value is too large for REG_SZ",
+        )
+    })?;
+    // SAFETY: the u16 data is deliberately passed as `size` bytes for REG_SZ
+    // and, like the optional NUL-terminated name, stays alive for the call,
+    // which only reads both buffers.
     let status = unsafe {
         RegSetValueExW(
             key.0,
-            name.as_ref()
-                .map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr())),
+            name.as_mut().map(|name| PWSTR(name.as_mut_ptr())),
             None,
             REG_SZ,
-            Some(bytes),
+            Some(value.as_mut_ptr().cast::<u8>()),
+            size,
         )
     };
     win32_result(status)
 }
 
 fn delete_tree_if_present(root: HKEY, path: &str) -> io::Result<()> {
-    let path = wide(path);
-    // SAFETY: path is a live, NUL-terminated UTF-16 buffer for the call.
-    let status = unsafe { RegDeleteTreeW(root, PCWSTR(path.as_ptr())) };
+    let mut path = wide(path);
+    // SAFETY: path is a live, NUL-terminated UTF-16 buffer the call only reads.
+    let status = unsafe { RegDeleteTreeW(root, Some(PWSTR(path.as_mut_ptr()))) };
     if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
         Ok(())
     } else {
