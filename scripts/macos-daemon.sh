@@ -1083,6 +1083,25 @@ start_daemon() {
 
 selftest() {
   local tmp
+  diag_mkdir_probe() {
+    local base="$1" dbl=0 a b
+    mkdir -p "$base"
+    for _ in $(seq 1 300); do
+      rmdir "$base/l" 2>/dev/null || true
+      a=0; b=0
+      mkdir "$base/l" 2>/dev/null & local pa=$!
+      mkdir "$base/l" 2>/dev/null & local pb=$!
+      wait "$pa" || a=1
+      wait "$pb" || b=1
+      if (( a == 0 && b == 0 )); then dbl=$((dbl + 1)); fi
+    done
+    rmdir "$base/l" 2>/dev/null || true
+    echo "DIAG mkdir-probe base=$base fstype=$(stat -f -c %T "$base") double_success=$dbl/300" >&2
+  }
+  diag_mkdir_probe "${PWD}/target/diag-probe"
+  diag_mkdir_probe "/tmp/diag-probe.$$"
+  findmnt -T "${PWD}/target" >&2 || true
+  uname -a >&2
   # Keep the fixture tree off /tmp and /var: on Darwin those are symlinks
   # (/tmp -> /private/tmp, /var -> /private/var) and the ancestor walk
   # must still be able to prove a successful install.
