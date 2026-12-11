@@ -577,6 +577,18 @@ install_lock_dir() {
   printf '%s\n' "${root:-$DEFAULT_ROOT}/.alighieri-install.lock"
 }
 
+# Take the lock directory. mkdir(1) alone is not enough: some implementations
+# (uutils coreutils, the default mkdir on current Ubuntu) check for the path
+# first and report success when a concurrent caller created it in between, so
+# two callers can both "win". The owner file is created with noclobber
+# (O_CREAT|O_EXCL in the shell itself), so exactly one caller claims the lock.
+# A caller that created nothing, or lost the claim, leaves the directory alone.
+try_install_lock() {
+  local dir="$1"
+  mkdir "$dir" 2>/dev/null || return 1
+  ( set -o noclobber; printf '%s\n' "$$" >"${dir}/owner" ) 2>/dev/null
+}
+
 # Shared lock for provision, install, and start. Nested callers in the same
 # process (install -> provision) increment depth instead of mkdir again.
 acquire_install_lock() {
@@ -588,7 +600,7 @@ acquire_install_lock() {
     INSTALL_LOCK_DEPTH=$((INSTALL_LOCK_DEPTH + 1))
     return 0
   fi
-  while ! mkdir "$dir" 2>/dev/null; do
+  while ! try_install_lock "$dir"; do
     n=$((n + 1))
     if (( n >= max )); then
       fail "another Alighieri install is in progress (${dir})"
@@ -602,7 +614,10 @@ release_install_lock() {
   (( INSTALL_LOCK_DEPTH > 0 )) || return 0
   INSTALL_LOCK_DEPTH=$((INSTALL_LOCK_DEPTH - 1))
   if (( INSTALL_LOCK_DEPTH == 0 )); then
-    rmdir "$(install_lock_dir)" 2>/dev/null || true
+    local dir
+    dir="$(install_lock_dir)"
+    rm -f "${dir}/owner"
+    rmdir "$dir" 2>/dev/null || true
   fi
 }
 
@@ -1687,6 +1702,20 @@ EOF
   INSTALL_LOCK_RETRIES=100
   PROVISION_LOCK_RETRIES=100
   [[ -d "$db/Users/_alighieri" ]] || fail "lock failure must not delete identity"
+  rmdir "$INSTALL_LOCK_DIR"
+
+  # A mkdir that reports success for an existing directory (uutils coreutils
+  # does this when it loses a creation race) must not grant a held lock.
+  mkdir "$INSTALL_LOCK_DIR"
+  : >"$INSTALL_LOCK_DIR/owner"
+  if ( mkdir() { command mkdir -p "$@"; }
+       INSTALL_LOCK_RETRIES=3
+       set -euo pipefail
+       provision ); then
+    fail "held lock must not be granted by a non-atomic mkdir"
+  fi
+  [[ -f "$INSTALL_LOCK_DIR/owner" ]] || fail "losing lock claim must not remove the owner file"
+  rm -f "$INSTALL_LOCK_DIR/owner"
   rmdir "$INSTALL_LOCK_DIR"
 
   # Two provisioners at the create boundary: one fails UniqueID assignment,
