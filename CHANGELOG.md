@@ -19,6 +19,17 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `alighieri::rdp::windows::registration::PLUGIN_CLSID` (Windows, `rdp`) is
   now a `windows_core` 0.101 `GUID`.
 
+### Fixed
+
+- `scripts/macos-daemon.sh` no longer relies on `mkdir` failing for an existing
+  directory to take its install lock. Some `mkdir` implementations (uutils
+  coreutils, the default on recent Ubuntu releases and on GitHub's
+  `ubuntu-latest` runners) report success to a caller that loses a creation
+  race, which let two concurrent runs hold the lock at once and made the
+  concurrent-provision self-test flaky in CI. The lock is now claimed with an
+  exclusive create of an owner file inside the lock directory. The system
+  `/bin/mkdir` on macOS was not affected.
+
 ## [0.8.0] - 2026-11-12
 
 ### Security
