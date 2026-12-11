@@ -1102,6 +1102,26 @@ selftest() {
   diag_mkdir_probe "/tmp/diag-probe.$$"
   findmnt -T "${PWD}/target" >&2 || true
   uname -a >&2
+  mkdir --version 2>&1 | head -2 >&2 || true
+  readlink -f "$(command -v mkdir)" >&2 || true
+  python3 - <<'PY' >&2 || true
+import os, multiprocessing as mp
+base = "/tmp/diag-pyprobe"
+os.makedirs(base, exist_ok=True)
+def mk(q):
+    try:
+        os.mkdir(base + "/l"); q.put(1)
+    except FileExistsError:
+        q.put(0)
+dbl = 0
+for _ in range(300):
+    try: os.rmdir(base + "/l")
+    except FileNotFoundError: pass
+    q = mp.Queue(); ps = [mp.Process(target=mk, args=(q,)) for _ in range(2)]
+    [p.start() for p in ps]; [p.join() for p in ps]
+    if q.get() + q.get() == 2: dbl += 1
+print("DIAG python os.mkdir double_success=%d/300" % dbl)
+PY
   # Keep the fixture tree off /tmp and /var: on Darwin those are symlinks
   # (/tmp -> /private/tmp, /var -> /private/var) and the ancestor walk
   # must still be able to prove a successful install.
