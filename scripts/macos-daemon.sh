@@ -586,7 +586,7 @@ install_lock_dir() {
 try_install_lock() {
   local dir="$1"
   mkdir "$dir" 2>/dev/null || return 1
-  ( set -o noclobber; printf '%s\n' "$BASHPID" >"${dir}/owner" ) 2>/dev/null
+  ( set -o noclobber; printf '%s\n' "$$" >"${dir}/owner" ) 2>/dev/null
 }
 
 # Shared lock for provision, install, and start. Nested callers in the same
