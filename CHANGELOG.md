@@ -6,6 +6,19 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
+### Security
+
+- Updated the locked `serde_json` to 1.0.157 to resolve
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html),
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
+  and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)
+  (unvalidated raw values, a nesting-limit bypass that can overflow the stack,
+  and a non-UTF-8 error message). Alighieri's own code only serializes JSON;
+  the JSON parser is reached through the ACME client, which parses responses
+  from the ACME service, and through the JSON log formatter.
+
 ### Changed
 
 - The Windows RDP transport now uses `windows-core` 0.101 with bindings
@@ -13,11 +26,19 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   The new generator emits raw Win32 handle and pointer types, so the transport's
   call sites were adapted. Because `windows-core` 0.101 requires COM
   implementations to be `Send + Sync`, the DVC plugin now retains the mstsc
-  listener and channel manager through agile references.
+  listener and channel manager through agile references. The generator has
+  since moved to `windows-bindgen` 0.104, which produces identical bindings.
 - Building the `rdp` feature on Windows no longer needs Rust 1.95: it now
   shares the Rust 1.88 minimum of the default build.
 - `alighieri::rdp::windows::registration::PLUGIN_CLSID` (Windows, `rdp`) is
-  now a `windows_core` 0.101 `GUID`.
+  now a `windows_core` 0.101 `GUID`; library users comparing it with a
+  `windows_core` 0.100 `GUID` must upgrade.
+- The Windows build's direct `windows-sys` dependency moved from 0.61 to 0.101,
+  the release line that `windows-core` is on.
+- Updated locked Rust dependencies, including Tokio 1.54.2, socket2 0.6.7, and
+  rustls-pki-types 1.16.0, and replaced the yanked pin-project-lite 0.2.17,
+  while retaining Rust 1.88 compatibility.
+- Refreshed CI and release actions and the Rust 1.100 container builder image.
 
 ### Fixed
 
@@ -29,6 +50,9 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   concurrent-provision self-test flaky in CI. The lock is now claimed with an
   exclusive create of an owner file inside the lock directory. The system
   `/bin/mkdir` on macOS was not affected.
+- Kept Clippy clean on Rust 1.100, which marks `std::process::ExitCode` as
+  `#[must_use]`, and ShellCheck clean on releases that report SC2329, without
+  changing behaviour.
 
 ## [0.8.0] - 2026-11-12
 
@@ -944,7 +968,8 @@ commercial license available for proprietary use (see
 - Configuration validation (`--check`, `--check --json`), machine-readable
   reload metadata (`config metadata --json`), and a `--version` / `-V` flag.
 
-[Unreleased]: https://github.com/wiresock/alighieri/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/wiresock/alighieri/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/wiresock/alighieri/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/wiresock/alighieri/compare/v0.7.3...v0.8.0
 [0.7.3]: https://github.com/wiresock/alighieri/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/wiresock/alighieri/compare/v0.7.1...v0.7.2
