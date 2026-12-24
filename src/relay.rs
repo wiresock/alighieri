@@ -633,6 +633,11 @@ where
         // buffer until the next write or the final shutdown — indefinitely if
         // the source then goes quiet (a keep-alive response, a paused stream).
         // On a plain TCP half this is a no-op.
+        //
+        // Known limit: such a writer makes its real progress inside this
+        // flush, where nothing marks activity, so a buffering sink is still
+        // measured per chunk (it must drain one read buffer per idle period)
+        // rather than per accepted piece like a plain socket.
         w.flush().await?;
         activity.mark();
     }

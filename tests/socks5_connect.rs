@@ -542,10 +542,15 @@ async fn unknown_command_gets_command_not_supported_reply() {
         .write_all(&[0x05, 0x09, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
         .await
         .unwrap();
-    let mut reply = [0u8; 4];
+    let mut reply = [0u8; 10];
     client.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply[0], 0x05);
     assert_eq!(reply[1], 0x07, "got reply 0x{:02x}", reply[1]);
+    // The whole request was consumed before the reply, so the connection ends
+    // with an orderly close. A reset here could destroy the reply on its way
+    // to the client.
+    let mut rest = [0u8; 1];
+    assert_eq!(client.read(&mut rest).await.unwrap(), 0);
 }
 
 #[tokio::test]

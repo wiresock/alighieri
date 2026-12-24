@@ -93,8 +93,10 @@ fn raise_fd_limit(config: &Config) {
             break;
         }
         // Some systems (macOS) refuse a soft limit above a kernel maximum even
-        // when the hard limit is "unlimited". Step down until one is accepted.
-        if target <= needed.max(soft + 1) {
+        // when the hard limit is "unlimited". Step down until one is accepted,
+        // below `needed` too: a partial raise still beats the starting limit,
+        // and the warning below reports the shortfall.
+        let Some(lower) = next_lower_fd_target(target, soft) else {
             tracing::warn!(
                 error = %io::Error::last_os_error(),
                 limit = target,
@@ -102,8 +104,8 @@ fn raise_fd_limit(config: &Config) {
             );
             target = soft;
             break;
-        }
-        target = (target / 2).max(needed).max(soft + 1);
+        };
+        target = lower;
     }
     let effective = target.max(soft);
     if effective < needed {
@@ -116,6 +118,15 @@ fn raise_fd_limit(config: &Config) {
              launchd 'SoftResourceLimits', or 'ulimit -n') or lower 'maxconnections'"
         );
     }
+}
+
+/// The next soft limit to try after `target` was refused: half of it, but
+/// still above the current `soft` limit. `None` once nothing above `soft` is
+/// left to try.
+#[cfg(unix)]
+fn next_lower_fd_target(target: u64, soft: u64) -> Option<u64> {
+    let floor = soft.saturating_add(1);
+    (target > floor).then(|| (target / 2).max(floor))
 }
 
 #[cfg(not(unix))]
@@ -3084,6 +3095,23 @@ mod tests {
         assert!(needed > 2 * cfg.max_connections as u64);
         assert!(needed <= FD_LIMIT_FLOOR);
         assert_eq!(fds_needed(usize::MAX), u64::MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_limit_steps_down_past_the_needed_value_until_just_above_the_soft_limit() {
+        // launchd: soft 256, kernel maximum 10240, `needed` 12800. The steps
+        // must reach a value the kernel accepts instead of stopping at `needed`.
+        let mut target = 65_536;
+        let mut tried = vec![target];
+        while let Some(lower) = next_lower_fd_target(target, 256) {
+            target = lower;
+            tried.push(target);
+        }
+        assert!(tried.contains(&8192), "{tried:?}");
+        assert_eq!(tried.last(), Some(&257));
+        assert_eq!(next_lower_fd_target(257, 256), None);
+        assert_eq!(next_lower_fd_target(u64::MAX, u64::MAX), None);
     }
 
     #[cfg(unix)]

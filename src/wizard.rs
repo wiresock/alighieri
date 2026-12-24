@@ -133,11 +133,13 @@ impl WizardState {
     }
 }
 
-/// The `Host` header values a browser sends when it really is talking to this
-/// wizard: the bound loopback address and, for the standard loopback addresses,
-/// `localhost`. Anything else means the page was reached under another name —
-/// the signature of a DNS-rebinding attack, where a hostile site re-points its
-/// own hostname at 127.0.0.1 to get same-origin access to a local server.
+/// The `Host` header values a browser sends when it talks to this wizard at
+/// its bound address: that address and, for the standard loopback addresses,
+/// `localhost`. Besides these, any other loopback name is accepted (see
+/// `host_is_loopback_name`). Anything else means the page was reached under
+/// another name — the signature of a DNS-rebinding attack, where a hostile
+/// site re-points its own hostname at 127.0.0.1 to get same-origin access to a
+/// local server.
 fn wizard_allowed_hosts(local_addr: SocketAddr) -> Vec<String> {
     let port = local_addr.port();
     let mut names = vec![match local_addr.ip() {
@@ -221,6 +223,18 @@ struct ImportPrefill {
     warnings: Vec<String>,
     /// The file the settings were imported from (shown in the form banner).
     source: PathBuf,
+    /// Which paths the imported configuration itself set.
+    pinned: PinnedPaths,
+}
+
+/// Paths that an imported configuration set explicitly. They name files the
+/// running proxy already uses, so they stay where they are when the operator
+/// saves to a different output path — unlike the wizard's own defaults, which
+/// follow the output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PinnedPaths {
+    userlist: bool,
+    log_file: bool,
 }
 
 struct HttpRequest {
@@ -491,7 +505,10 @@ fn route_request(request: &HttpRequest, state: &WizardState) -> Result<HttpRespo
             let wizard_form = wizard_form_from_submission(
                 &form,
                 &state.default_output_path,
-                state.prefill.as_ref().map(|prefill| &prefill.form),
+                state
+                    .prefill
+                    .as_ref()
+                    .map_or_else(PinnedPaths::default, |prefill| prefill.pinned),
             )
             .map_err(|e| HttpResponse::html(400, "Bad Request", render_error(&e)))?;
             let config_text = render_config(&wizard_form);
@@ -568,6 +585,7 @@ fn request_host<'a>(
         .allowed_hosts
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(host))
+        || host_is_loopback_name(host)
     {
         Ok(host)
     } else {
@@ -576,11 +594,45 @@ fn request_host<'a>(
             403,
             "Forbidden",
             &format!(
-                "this config wizard only answers requests addressed to its loopback URL, http://{}/ (through an SSH tunnel, forward the same local port)",
+                "this config wizard only answers requests addressed to a loopback URL such as http://{}/ (localhost or a loopback IP address, on any port)",
                 state.allowed_hosts.first().map_or("", String::as_str)
             ),
         ))
     }
+}
+
+/// Whether a `Host` value is `localhost` or a loopback IP literal, with an
+/// optional port. A hostname an attacker re-points at this machine is never
+/// one of these, so they are safe to accept on any port — which is what lets
+/// the wizard be reached through an SSH tunnel on a different local port or
+/// loopback address. Only the standard textual forms are recognised: shorthand
+/// such as `127.1` is not.
+fn host_is_loopback_name(host: &str) -> bool {
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((name, "")) => (name, None),
+            Some((name, port)) => match port.strip_prefix(':') {
+                Some(port) => (name, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        }
+    };
+    if port.is_some_and(|port| {
+        port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        return false;
+    }
+    if host.starts_with('[') {
+        return name.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Rejects a state-changing request that a browser attributes to another site.
@@ -622,11 +674,18 @@ fn check_request_origin(request: &HttpRequest, host: &str) -> Result<(), HttpRes
 /// - it starts with the header the wizard writes, or loads as a valid Alighieri
 ///   configuration.
 ///
+/// A path that does not exist yet must not be able to turn into an existing
+/// file once its directories are created (see `check_new_output_path`).
+/// Replacing a file keeps its previous content as `<name>.bak`, which in turn
+/// replaces any earlier `<name>.bak`.
+///
 /// A symlink is left to the write path, which never writes through one.
 fn check_output_overwrite(output_path: &Path, state: &WizardState) -> Result<(), String> {
     let metadata = match std::fs::symlink_metadata(output_path) {
         Ok(metadata) => metadata,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return check_new_output_path(output_path);
+        }
         Err(e) => {
             return Err(format!(
                 "cannot inspect the existing output path {}: {e}",
@@ -644,27 +703,46 @@ fn check_output_overwrite(output_path: &Path, state: &WizardState) -> Result<(),
             output_path.display()
         ));
     }
-    if metadata.len() == 0 {
-        return Ok(());
-    }
     let started_for = std::iter::once(state.default_output_path.as_path()).chain(
         state
             .prefill
             .as_ref()
             .map(|prefill| prefill.source.as_path()),
     );
-    for path in started_for {
-        if paths_refer_to_same_file(output_path, path) {
-            return Ok(());
-        }
+    let replaceable = metadata.len() == 0
+        || started_for
+            .into_iter()
+            .any(|path| paths_refer_to_same_file(output_path, path))
+        || existing_file_is_alighieri_config(output_path, metadata.len());
+    if !replaceable {
+        return Err(format!(
+            "refusing to overwrite {}: the file already exists and is not an Alighieri configuration. Choose a different output path, or move or remove that file first. To replace it deliberately, restart the wizard with --output set to that path.",
+            output_path.display()
+        ));
     }
-    if existing_file_is_alighieri_config(output_path, metadata.len()) {
-        return Ok(());
+    Ok(())
+}
+
+/// The output path does not exist as written. That is only proof that nothing
+/// will be overwritten if its directory exists: the write path creates missing
+/// directories, and once `missing/` exists, `missing/../notes.txt` names a file
+/// this check never saw. Refuse a `..` that climbs out of a directory which
+/// is not there yet.
+fn check_new_output_path(output_path: &Path) -> Result<(), String> {
+    let climbs = output_path
+        .components()
+        .any(|component| component == Component::ParentDir);
+    let parent_exists = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .is_none_or(|parent| parent.is_dir());
+    if climbs && !parent_exists {
+        return Err(format!(
+            "refusing to write {}: the path uses '..' through a directory that does not exist, so what it would replace cannot be checked. Enter the output path without '..'.",
+            output_path.display()
+        ));
     }
-    Err(format!(
-        "refusing to overwrite {}: the file already exists and is not an Alighieri configuration. Choose a different output path, or move or remove that file first. To replace it deliberately, restart the wizard with --output set to that path.",
-        output_path.display()
-    ))
+    Ok(())
 }
 
 /// Whether an existing regular file is recognisably an Alighieri configuration:
@@ -895,15 +973,15 @@ fn wizard_form_from_fields(
     fields: &HashMap<String, String>,
     default_output_path: &Path,
 ) -> Result<WizardForm, String> {
-    wizard_form_from_submission(fields, default_output_path, None)
+    wizard_form_from_submission(fields, default_output_path, PinnedPaths::default())
 }
 
-/// Parses and validates one form submission. `imported` is the form that was
-/// extracted from an `--import`ed configuration, when the wizard is editing one.
+/// Parses and validates one form submission. `pinned` says which paths came
+/// from an `--import`ed configuration, when the wizard is editing one.
 fn wizard_form_from_submission(
     fields: &HashMap<String, String>,
     default_output_path: &Path,
-    imported: Option<&WizardForm>,
+    pinned: PinnedPaths,
 ) -> Result<WizardForm, String> {
     let template = WizardTemplate::from_form(field(fields, "template", "local-no-auth"))?;
     validate_single_line_path("default output path", default_output_path)?;
@@ -926,8 +1004,8 @@ fn wizard_form_from_submission(
     // the output elsewhere. A path that came from an imported configuration is
     // not such a default, even when it is spelled the same: it names a file
     // the running proxy already uses, so it stays where the import put it.
-    let rebase_userlist = imported.is_none_or(|form| form.userlist_path.is_none());
-    let rebase_log = imported.is_none_or(|form| form.log_file.is_none());
+    let rebase_userlist = !pinned.userlist;
+    let rebase_log = !pinned.log_file;
     let userlist_path = if template == WizardTemplate::PublicTls {
         required_path_field(
             fields,
@@ -2438,6 +2516,10 @@ fn load_import_prefill(path: &Path, output_path: &Path) -> Result<ImportPrefill,
         form,
         warnings,
         source: path.to_path_buf(),
+        pinned: PinnedPaths {
+            userlist: original.userlist.is_some(),
+            log_file: original.log_file.is_some(),
+        },
     })
 }
 
@@ -2848,20 +2930,29 @@ fn rulesets_equivalent(a: &RuleSet, b: &RuleSet) -> bool {
 }
 
 fn write_config_atomically(path: &Path, contents: &[u8]) -> std::io::Result<WriteReport> {
-    let existed = path.exists();
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         std::fs::create_dir_all(parent)?;
     }
+    // Only now: creating a missing directory can make a path with `..` in it
+    // resolve to a file that was not reachable before, and that file must be
+    // backed up like any other.
+    let existed = path.exists();
     let (temp_path, mut file) = create_config_temp(path, existed)?;
     {
         file.write_all(contents)?;
         file.sync_all()?;
     }
     drop(file);
-    let backup_path = if existed {
+    // An empty file has nothing to keep, and backing it up would replace an
+    // earlier backup with nothing.
+    let worth_backing_up = existed
+        && std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(true);
+    let backup_path = if worth_backing_up {
         match create_config_backup(path) {
             Ok(backup) => Some(backup),
             // The config can vanish between the exists() snapshot and the
@@ -3141,18 +3232,25 @@ fn random_token() -> String {
     token
 }
 
+/// Reports the save on stdout. Best-effort: the configuration is already
+/// written, and a launcher that stopped reading stdout must not turn the
+/// report into a panic that keeps the wizard from finishing.
 fn print_save_report(report: &WriteReport) {
-    println!(
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
         "alighieri: wrote configuration to {}",
         report.output_path.display()
     );
     if let Some(backup) = &report.backup_path {
-        println!(
+        let _ = writeln!(
+            out,
             "alighieri: previous configuration backed up to {}",
             backup.display()
         );
     }
-    println!(
+    let _ = writeln!(
+        out,
         "alighieri: run with: alighieri --config {}",
         shell_quote_path(&report.output_path)
     );
@@ -5828,6 +5926,7 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
             form,
             warnings: Vec::new(),
             source: PathBuf::from("public.conf"),
+            pinned: PinnedPaths::default(),
         };
         let public_html = render_wizard_form("token", Path::new("alighieri.conf"), Some(&prefill));
         assert!(public_html.contains(r#"value="public-tls" checked"#));
@@ -5848,6 +5947,7 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
             form: sample_form(WizardTemplate::LanUsername, Some(PathBuf::from("users"))),
             warnings: Vec::new(),
             source: PathBuf::from("lan.conf"),
+            pinned: PinnedPaths::default(),
         };
 
         let html = render_wizard_form("token", Path::new("alighieri.conf"), Some(&prefill));
@@ -5869,6 +5969,7 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
             form,
             warnings: Vec::new(),
             source: PathBuf::from("public.conf"),
+            pinned: PinnedPaths::default(),
         };
 
         let html = render_wizard_form("token", Path::new("alighieri.conf"), Some(&prefill));
@@ -6324,6 +6425,7 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
             form: custom_form,
             warnings: custom_warnings,
             source: PathBuf::from("public.conf"),
+            pinned: PinnedPaths::default(),
         }));
         assert!(banner.contains("may broaden"), "{banner}");
     }
@@ -6412,6 +6514,7 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
             },
             warnings: vec!["TLS listener (tls.certfile / tls.keyfile)".into()],
             source: PathBuf::from("existing.conf"),
+            pinned: PinnedPaths::default(),
         };
         let html = render_wizard_form("token", Path::new("out.conf"), Some(&prefill));
         assert!(html.contains(r#"value="lan-username" checked"#));
@@ -7671,15 +7774,43 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
             assert_eq!(response.status, 200, "{host}");
         }
 
-        // A rebound hostname, another port, and the other loopback family are
-        // all refused even though the token is correct.
+        // Any other loopback name is this machine too — an SSH tunnel on
+        // another local port or address — and cannot be a rebound hostname.
+        for host in [
+            "127.0.0.1:18081",
+            "127.0.0.1",
+            "127.0.0.2:9",
+            "localhost",
+            "[::1]:18080",
+            "[::1]",
+        ] {
+            let response = respond(
+                &wizard_request("GET", "/?token=token", &[("Host", host)], ""),
+                &state,
+            );
+            assert_eq!(response.status, 200, "{host}");
+        }
+
+        // A rebound hostname is refused even though the token is correct, and
+        // so is anything that only resembles a loopback name.
         for host in [
             "evil.example",
             "evil.example:18080",
-            "127.0.0.1:18081",
-            "127.0.0.1",
-            "[::1]:18080",
             "127.0.0.1:18080.evil.example",
+            "localhost.evil.example:18080",
+            "127.0.0.1.evil.example",
+            "127.1:18080",
+            "0x7f000001:18080",
+            "127.0.0.1:",
+            "127.0.0.1:99999999",
+            "127.0.0.1:18080:1",
+            "user@127.0.0.1:18080",
+            "[::1",
+            "[::1]x",
+            "::1",
+            "[127.0.0.1]:18080",
+            "192.168.1.10:18080",
+            "[2001:db8::1]:18080",
             "",
         ] {
             let response = respond(
@@ -7898,6 +8029,81 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
         // The refusal does not end the run; another path still works.
         let output = dir.path().join("alighieri.conf");
         assert_eq!(respond(&generate_to(&output), &state).status, 200);
+    }
+
+    #[test]
+    fn generate_refuses_a_parent_dir_path_through_a_missing_directory() {
+        // `missing/../notes.txt` does not exist until `missing/` is created,
+        // which the write path does. The guard must not take "not found" for
+        // "nothing to overwrite".
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("notes.txt");
+        let original = "shopping list\n";
+        std::fs::write(&victim, original).unwrap();
+        let state = local_wizard_state(Path::new("alighieri.conf"));
+
+        let sneaky = dir.path().join("missing").join("..").join("notes.txt");
+        let response = respond(&generate_to(&sneaky), &state);
+
+        assert_eq!(response.status, 409, "{}", response.body);
+        assert!(
+            response
+                .body
+                .contains("through a directory that does not exist"),
+            "{}",
+            response.body
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), original);
+        // Nothing was created either: no directory, backup or temp file.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // `..` through a directory that exists resolves normally, so the usual
+        // checks see the real target.
+        std::fs::create_dir(dir.path().join("present")).unwrap();
+        let through_present = dir.path().join("present").join("..").join("notes.txt");
+        let response = respond(&generate_to(&through_present), &state);
+        assert_eq!(response.status, 409);
+        assert!(response.body.contains("refusing to overwrite"));
+        let fresh = dir.path().join("present").join("..").join("fresh.conf");
+        assert_eq!(respond(&generate_to(&fresh), &state).status, 200);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), original);
+    }
+
+    #[test]
+    fn a_file_revealed_by_creating_directories_is_backed_up() {
+        // Defence in depth behind the guard: the writer decides whether a
+        // backup is needed only after the directories exist.
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("old.conf");
+        std::fs::write(&victim, "previous\n").unwrap();
+        let sneaky = dir.path().join("missing").join("..").join("old.conf");
+
+        let report = write_config_atomically(&sneaky, b"new\n").unwrap();
+
+        assert!(report.backup_path.is_some());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "new\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("old.conf.bak")).unwrap(),
+            "previous\n"
+        );
+    }
+
+    #[test]
+    fn replacing_an_empty_file_keeps_the_earlier_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("alighieri.conf");
+        std::fs::write(&output, "").unwrap();
+        let backup = dir.path().join("alighieri.conf.bak");
+        std::fs::write(&backup, "earlier backup\n").unwrap();
+
+        let report = write_config_atomically(&output, b"new\n").unwrap();
+
+        assert_eq!(report.backup_path, None);
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "new\n");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "earlier backup\n"
+        );
     }
 
     #[test]
@@ -8128,7 +8334,7 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
     }
 
     #[test]
-    fn ipv6_listeners_and_client_ranges_are_rejected_instead_of_denying_everyone() {
+    fn ipv6_listeners_and_client_ranges_are_rejected_instead_of_denying_ipv6_clients() {
         // The generated `client pass` rule ends in `to: 0.0.0.0/0`, which is
         // matched against the listener address and never contains an IPv6 one.
         let form = sample_form(WizardTemplate::LocalNoAuth, None);
@@ -8207,11 +8413,12 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
         // The imported configuration itself says `userlist: users` and
         // `logfile: logs/alighieri.log` — the same spelling as the wizard's
         // defaults, but real files the proxy already uses.
-        let mut imported = sample_form(WizardTemplate::LanUsername, Some(PathBuf::from("users")));
-        imported.log_file = Some(PathBuf::from("logs").join("alighieri.log"));
+        let pinned = PinnedPaths {
+            userlist: true,
+            log_file: true,
+        };
         let form =
-            wizard_form_from_submission(&fields, Path::new("alighieri.conf"), Some(&imported))
-                .unwrap();
+            wizard_form_from_submission(&fields, Path::new("alighieri.conf"), pinned).unwrap();
         assert_eq!(form.userlist_path, Some(PathBuf::from("users")));
         assert_eq!(
             form.log_file,
@@ -8220,15 +8427,50 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
 
         // An import that set neither leaves the wizard's own defaults in the
         // form, and those still follow the output.
-        let imported = sample_form(WizardTemplate::LocalNoAuth, None);
-        assert!(imported.log_file.is_none());
-        let form =
-            wizard_form_from_submission(&fields, Path::new("alighieri.conf"), Some(&imported))
-                .unwrap();
+        let form = wizard_form_from_submission(
+            &fields,
+            Path::new("alighieri.conf"),
+            PinnedPaths::default(),
+        )
+        .unwrap();
         assert_eq!(form.userlist_path, Some(PathBuf::from("new").join("users")));
         assert_eq!(
             form.log_file,
             Some(PathBuf::from("new").join("logs").join("alighieri.log"))
+        );
+    }
+
+    #[test]
+    fn import_pins_only_the_paths_the_configuration_set() {
+        let dir = tempfile::tempdir().unwrap();
+        // Username auth through an external verifier: no `userlist`, no
+        // `logfile`. The form still shows the wizard's default userlist, and
+        // that default must keep following the output path.
+        let source = dir.path().join("verifier.conf");
+        std::fs::write(
+            &source,
+            "internal: 0.0.0.0 port = 1080\n\
+             socksmethod: username\n\
+             auth.command: /usr/local/bin/check-user\n\
+             client pass { from: 192.168.0.0/16 to: 0.0.0.0/0 }\n\
+             socks pass { from: 0.0.0.0/0 to: 0.0.0.0/0 }\n",
+        )
+        .unwrap();
+        let prefill = load_import_prefill(&source, Path::new("verifier.conf")).unwrap();
+        assert_eq!(prefill.pinned, PinnedPaths::default());
+
+        let explicit = dir.path().join("explicit.conf");
+        let mut form = sample_form(WizardTemplate::LanUsername, Some(PathBuf::from("users")));
+        form.listen_host = "0.0.0.0".into();
+        form.trusted_client = "192.168.0.0/16".into();
+        std::fs::write(&explicit, render_config(&form)).unwrap();
+        let prefill = load_import_prefill(&explicit, Path::new("explicit.conf")).unwrap();
+        assert_eq!(
+            prefill.pinned,
+            PinnedPaths {
+                userlist: true,
+                log_file: false,
+            }
         );
     }
 

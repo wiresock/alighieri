@@ -200,16 +200,16 @@ configuration *generation*, not remote administration:
 - it binds to loopback only (override the port with `--listen 127.0.0.1:PORT`,
   which is still validated to stay on a loopback address);
 - the URL carries a random per-run token, and requests without it are refused;
-- it only answers requests addressed to its own loopback URL
-  (`127.0.0.1:PORT` or `localhost:PORT`) and refuses form submissions that a
-  browser attributes to another site, so a web page cannot reach it through DNS
-  rebinding or a cross-site request;
+- it only answers requests addressed to `localhost` or a loopback IP address
+  (or the address it was told to listen on) and refuses form submissions that
+  a browser attributes to another site, so a web page cannot reach it through
+  DNS rebinding or a cross-site request;
 - it saves once: after a successful save every further request is refused and
   the process exits;
-- it replaces an existing file (keeping `<name>.bak`) only when that file is
-  the path the wizard was started for or is recognisably an Alighieri
-  configuration; it refuses to overwrite anything else and asks for another
-  path;
+- it replaces an existing file only when that file is the path the wizard was
+  started for or is recognisably an Alighieri configuration; it refuses to
+  overwrite anything else and asks for another path. The replaced file is kept
+  as `<name>.bak`, which replaces any earlier `<name>.bak`;
 - it never exposes runtime control, credential browsing, or service management.
 
 Three built-in templates seed the form:
@@ -299,9 +299,9 @@ Keep SSH open and open the printed tokenized
 `http://127.0.0.1:8080/?token=...` URL in the local browser. The tunnel maps
 local port 8080 to the VPS loopback listener, so do **not** open TCP 8080 in the
 VPS firewall and do not bind the wizard publicly. If 8080 is occupied, choose
-another port in both commands: the wizard only answers requests addressed to
-the port it listens on, so the local and remote ends of the tunnel must use the
-same port. Do not post or share the tokenized URL.
+another port in both commands (if the local and remote ports differ, open the
+printed URL with the local port in place of the remote one). Do not post or
+share the tokenized URL.
 
 After the wizard writes the service configuration, create the first user and
 make the resulting file service-readable before running the normal installer.
@@ -495,7 +495,7 @@ socks pass "allow-default" {
 | `egress`           | `direct`        | Outbound transport: `direct`, or optional Windows `rdp` for TCP CONNECT (restart-only) |
 | `external`         | `0.0.0.0`       | Source address for direct outbound connections; RDP mode requires an unspecified address |
 | `proxyprotocol`    | —               | Trusted upstream CIDR(s) allowed to send a PROXY protocol (v1/v2) header; the real client address then drives rules/limits/logs. Unset disables it |
-| `socksmethod`      | `none`          | Offered auth methods (`none`, `username`). `clientmethod` is accepted as an alias; setting both to different values is an error |
+| `socksmethod`      | `none`          | Offered auth methods (`none`, `username`). Dante's `clientmethod` is read only when `socksmethod` is absent |
 | `userlist`         | —               | Path to `username:password-or-hash` file             |
 | `auth.command`     | —               | External verifier program; runs per credential (username/password on stdin, exit 0 = allow) instead of the userlist |
 | `auth.cachettl`    | `300`           | Reuse successful credential checks for this many seconds (`0` disables) |
@@ -506,7 +506,7 @@ socks pass "allow-default" {
 | `udp.portrange`    | —               | Bind the client-facing UDP relay port (`BND.PORT`) within a fixed `MIN-MAX` range for firewalling; unset uses an ephemeral port |
 | `udp.strictreply`  | `true`          | Require UDP replies from the exact remote `host:port` contacted; set `false` to relax to host-only for compatibility (see below) |
 | `udp.advertise`    | —               | Public host (IP or hostname) advertised as the `BND.ADDR` in the UDP ASSOCIATE reply, for a proxy reached via NAT; the real relay port is kept. A hostname is resolved per association via the async resolver (bounded by `dns.timeout`), falling back to the bound relay address if it cannot be resolved — so `--check` validates only its syntax, not reachability |
-| `maxconnections`   | `1024`          | Maximum concurrent client TCP connections. Each needs up to three file descriptors; on Unix the soft open-file limit is raised at start-up when it is too low, up to the hard limit |
+| `maxconnections`   | `1024`          | Maximum concurrent client TCP connections. Each needs up to three file descriptors; on Unix the soft open-file limit is raised at start-up to at least 65536 (more if `maxconnections` needs it), up to the hard limit |
 | `shutdown.draintimeout` | `10`       | Seconds shutdown waits for in-flight connections before aborting the rest. `0` severs them immediately (the most aggressive setting — it is **not** an "unlimited" drain; a shutdown then logs a warning) |
 | `logoutput`        | `stdout`        | One or more of `stdout`, `stderr`, `file`            |
 | `logfile`          | —               | File path used when `logoutput` includes `file`      |
@@ -726,7 +726,7 @@ Each directive may appear at most once in a rule, and `method`, `command`,
 `protocol` and `bandwidth` are valid only in a `socks` rule; anything else is a
 configuration error rather than being silently ignored. Dante's `log:` directive
 is accepted for compatibility (with Dante's values `connect`, `disconnect`,
-`data`, `error`, `ioop`, `tcpinfo`) and has no effect.
+`data`, `error`, `iooperation`/`ioop`, `tcpinfo`) and has no effect.
 
 A comment starts with `#` at the beginning of a line or after whitespace. A `#`
 inside a value is rejected rather than cutting the value short.
@@ -1431,7 +1431,7 @@ inspection, stop, and uninstall, see
  src/
  ├── lib.rs            # Module declarations and crate documentation
  ├── main.rs           # CLI entry point and command dispatch
- ├── bin/              # The RDP remote agent binary (Windows, `rdp` feature)
+ ├── bin/              # Helper binaries: installer file helper, RDP transport and agent
  ├── runtime.rs        # Logging, signals, reload and the server run loops
  ├── server.rs         # Accept loop, connection limit, shutdown drain
  ├── connection.rs     # Per-client SOCKS5 state machine

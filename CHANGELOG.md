@@ -29,6 +29,10 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   `key=value` text was written to the log unescaped and could fake log records
   or fields. Such values are now quoted and escaped.
 - **Rule forms that silently failed open are now errors** (see *Changed*).
+- **`clientmethod: none` after `socksmethod: username` switched authentication
+  off**, because both set the same list and the later line won. This is the
+  usual pair in a configuration migrated from Dante. `socksmethod` now decides
+  in either order; `clientmethod` is read only when `socksmethod` is absent.
 - **Argon2 cost parameters in the userlist are bounded** (at most 1 GiB of
   memory, 64 iterations, 16 lanes). A hash with extreme parameters could make a
   single login attempt exhaust memory.
@@ -60,8 +64,9 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 - A relay that ended with an error reported zero bytes; the bytes forwarded
   before the error are now counted in metrics, logs and plugin statistics.
-- A destination that accepted data slowly but steadily could be cut off by
-  `iotimeout` in the middle of a large write.
+- A plain TCP peer that accepted data slowly but steadily could be cut off by
+  `iotimeout` in the middle of a large write. (A TLS client is still measured
+  per 32 KiB chunk.)
 - Logging to a closed pipe or terminal (`alighieri | head`, a dead log
   collector) aborted the process. Write failures on the console are now
   ignored.
@@ -102,8 +107,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   with a wait hint that covers `shutdown.draintimeout`, so the Service Control
   Manager no longer treats a long drain as a hang or delivers further controls.
 - Configuration wizard: an IPv6 listen address or trusted range produced a
-  configuration that denied every client; these are now rejected with an
-  explanation. Userlist and log paths from an imported configuration are no
+  configuration whose IPv4-only rules denied every IPv6 client; these are now
+  rejected with an explanation (use `0.0.0.0`, or add IPv6 rules by hand). Userlist and log paths from an imported configuration are no
   longer moved next to a new output path.
 - `scripts/alighieri.sh` could not recover an interrupted unit migration where
   `/run` is mounted `noexec`; the recovery helper is now staged in a private
@@ -129,8 +134,6 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
     second `from:` replaced the first);
   - `method`, `command` or `protocol` in a `client` rule (they were ignored,
     so the rule matched more than written);
-  - `clientmethod` and `socksmethod` set to different values (the later line
-    silently replaced the earlier);
   - a `#` in the middle of a value, such as `logfile: /var/log/a#1.log`
     (everything after it was dropped as a comment); a comment must start the
     line or follow whitespace;
@@ -138,9 +141,9 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
     line was swallowed as a log value);
   - a rule hostname whose last label is all digits, such as `10.0.0.300`
     (a mistyped IP address was treated as a hostname that never matches).
-- On Unix the soft open-file limit is raised at start-up towards the hard
-  limit when it is too low for `maxconnections` (each connection needs up to
-  three descriptors), with a warning if the hard limit is still too low.
+- On Unix the soft open-file limit is raised at start-up to at least 65536,
+  or more if `maxconnections` needs it (each connection needs up to three
+  descriptors), up to the hard limit, with a warning if that is still too low.
   Previously the default limit of 1024 was exhausted at about a third of the
   default `maxconnections`.
 - The generated systemd unit sets `LimitNOFILE=65536` and the macOS

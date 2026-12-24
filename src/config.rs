@@ -643,7 +643,8 @@ fn parse_config_text(
     let mut i = 0;
     while i < lines.len() {
         let lineno = i + 1;
-        let stripped = strip_comment(lines[i], lineno)?;
+        let stripped =
+            strip_comment(lines[i], lineno).map_err(|e| with_source_context(e, source))?;
         let trimmed = stripped.trim();
         if trimmed.is_empty() {
             i += 1;
@@ -717,9 +718,8 @@ struct Builder {
     external: Option<IpAddr>,
     proxy_protocol: Option<Vec<Cidr>>,
     socks_methods: Option<Vec<AuthKind>>,
-    /// Which spelling (`socksmethod` or `clientmethod`) last set
-    /// `socks_methods`, to detect the two disagreeing.
-    socks_methods_key: Option<&'static str>,
+    /// `clientmethod`, used only when `socksmethod` is absent.
+    client_methods: Option<Vec<AuthKind>>,
     connect_timeout: Option<Duration>,
     handshake_timeout: Option<Duration>,
     io_timeout: Option<Duration>,
@@ -773,7 +773,12 @@ impl Builder {
         let internal = self
             .internal
             .ok_or_else(|| Error::Config("missing required setting: internal".into()))?;
-        let socks_methods = self.socks_methods.unwrap_or_else(|| vec![AuthKind::None]);
+        // `socksmethod` decides whenever it is given; `clientmethod` is only a
+        // fallback spelling for it.
+        let socks_methods = self
+            .socks_methods
+            .or(self.client_methods)
+            .unwrap_or_else(|| vec![AuthKind::None]);
 
         if socks_methods.is_empty() {
             return Err(Error::Config(
@@ -943,37 +948,19 @@ fn parse_setting(b: &mut Builder, key: &str, vals: &[String], lineno: usize) -> 
             }
             b.proxy_protocol = Some(cidrs);
         }
-        "socksmethod" | "clientmethod" => {
-            // clientmethod is accepted for Dante familiarity; Alighieri performs
-            // authentication at the SOCKS layer, so both populate the one
-            // offered method list. In Dante they are separate settings, so a
-            // migrated config can carry both with different values — and a
-            // `clientmethod: none` after `socksmethod: username` would switch
-            // authentication off. Refuse that rather than let the later line
-            // win silently.
-            let methods = parse_methods(vals, lineno)?;
-            let alias = if key == "clientmethod" {
-                "clientmethod"
-            } else {
-                "socksmethod"
-            };
-            if let (Some(previous), Some(previous_alias)) =
-                (b.socks_methods.as_ref(), b.socks_methods_key)
-            {
-                if previous_alias != alias && *previous != methods {
-                    return Err(cfg_err(
-                        lineno,
-                        &format!(
-                            "'{alias}' conflicts with the earlier '{previous_alias}': both set \
-                             the SOCKS authentication methods here (Alighieri has no \
-                             separate client-level method), so give them the same value \
-                             or keep only 'socksmethod'"
-                        ),
-                    ));
-                }
-            }
-            b.socks_methods = Some(methods);
-            b.socks_methods_key = Some(alias);
+        "socksmethod" => {
+            b.socks_methods = Some(parse_methods(vals, lineno)?);
+        }
+        "clientmethod" => {
+            // Accepted for Dante familiarity. In Dante this is a separate,
+            // connection-level setting, and a migrated config normally carries
+            // `clientmethod: none` next to the `socksmethod` that actually
+            // selects SOCKS authentication. Alighieri authenticates at the
+            // SOCKS layer only, so `socksmethod` always decides and this is
+            // just a fallback spelling when it is absent. It must never
+            // replace `socksmethod` by coming later in the file: that turned
+            // `socksmethod: username` off.
+            b.client_methods = Some(parse_methods(vals, lineno)?);
         }
         "connecttimeout" | "connect.timeout" => {
             b.connect_timeout = Some(Duration::from_secs(parse_nonzero_secs(
@@ -1712,7 +1699,7 @@ fn parse_rule(tokens: &[String], lineno: usize) -> Result<Rule> {
                             lineno,
                             &format!(
                                 "unknown log value '{value}' (expected connect, disconnect, \
-                                 data, error, ioop or tcpinfo; if this was meant as a rule \
+                                 data, error, iooperation or tcpinfo; if this was meant as a rule \
                                  directive, it is not one Alighieri knows)"
                             ),
                         ));
@@ -1776,7 +1763,7 @@ fn unquote_rule_name(name: &str, lineno: usize) -> Result<String> {
 fn is_dante_log_value(value: &str) -> bool {
     matches!(
         value.to_ascii_lowercase().as_str(),
-        "connect" | "disconnect" | "data" | "error" | "ioop" | "tcpinfo"
+        "connect" | "disconnect" | "data" | "error" | "ioop" | "iooperation" | "tcpinfo"
     )
 }
 
@@ -3008,26 +2995,28 @@ socks pass {
 
     #[test]
     fn clientmethod_cannot_silently_override_socksmethod() {
-        // In Dante these are separate settings; here both set the one method
-        // list, so `clientmethod: none` after `socksmethod: username` would
-        // turn authentication off.
+        // In Dante these are separate settings, and `clientmethod: none` next
+        // to `socksmethod: username` is the usual pair. `socksmethod` decides
+        // in either order; a later `clientmethod: none` used to switch
+        // authentication off.
         for text in [
             "socksmethod: username\nclientmethod: none",
             "clientmethod: none\nsocksmethod: username",
         ] {
-            let err = Config::parse(&format!(
+            let cfg = Config::parse(&format!(
                 "internal: 0.0.0.0 port = 1080\nuserlist: /nonexistent\n{text}"
             ))
-            .unwrap_err();
-            assert!(err.to_string().contains("conflicts with"), "{text}: {err}");
+            .unwrap();
+            assert_eq!(cfg.socks_methods, vec![AuthKind::Username], "{text}");
         }
-        // Agreeing values, or either spelling alone, still load.
-        let cfg =
-            Config::parse("internal: 0.0.0.0 port = 1080\nclientmethod: none\nsocksmethod: none")
-                .unwrap();
-        assert_eq!(cfg.socks_methods, vec![AuthKind::None]);
+        // `clientmethod` alone still works as a spelling of `socksmethod`.
         let cfg = Config::parse("internal: 0.0.0.0 port = 1080\nclientmethod: none").unwrap();
         assert_eq!(cfg.socks_methods, vec![AuthKind::None]);
+        let cfg = Config::parse(
+            "internal: 0.0.0.0 port = 1080\nuserlist: /nonexistent\nclientmethod: username",
+        )
+        .unwrap();
+        assert_eq!(cfg.socks_methods, vec![AuthKind::Username]);
     }
 
     #[test]

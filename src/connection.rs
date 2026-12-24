@@ -290,13 +290,19 @@ impl Connection {
         // the remote agent) look names up, and tell from the reply code which
         // of them exist.
         if let TargetAddr::Domain(host, port) = &request.dest {
-            if !self.config.rules.connect_to_host_reachable(
+            if let Some(decision) = self.config.rules.connect_to_host_denied(
                 self.peer.ip().to_canonical(),
                 self.peer.port(),
                 method,
                 host,
                 *port,
             ) {
+                self.metrics.rule_hit(
+                    Scope::Socks,
+                    decision.verdict,
+                    decision.source_line,
+                    decision.rule_name.clone(),
+                );
                 self.metrics.socks_request_denied();
                 socks5::write_reply(
                     &mut self.stream,
@@ -304,7 +310,13 @@ impl Connection {
                     socks5::unspecified_v4(),
                 )
                 .await?;
-                info!(peer = %self.peer, dest = %request.dest, "connect denied by socks rules before resolution");
+                info!(
+                    peer = %self.peer,
+                    dest = %request.dest,
+                    rule_line = ?decision.source_line,
+                    rule_name = decision.rule_name.as_deref().unwrap_or(""),
+                    "connect denied by socks rules before resolution"
+                );
                 return Err(Error::AccessDenied);
             }
         }

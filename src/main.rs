@@ -1793,7 +1793,7 @@ fn upsert_userlist_entry(
 
 fn delete_userlist_entry(userlist: &Path, username: &str) -> Result<bool, UserlistMutationError> {
     let _lock = acquire_userlist_lock(userlist).map_err(UserlistMutationError::Update)?;
-    let existing = std::fs::read_to_string(userlist).map_err(UserlistMutationError::Read)?;
+    let existing = read_userlist_no_follow(userlist).map_err(UserlistMutationError::Read)?;
     let mut removed = false;
     let mut lines = Vec::new();
     for existing_line in existing.lines() {
@@ -2069,7 +2069,10 @@ pub(crate) fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // `O_NONBLOCK` so that opening a FIFO returns at once instead of
+        // waiting for a writer; callers then reject anything that is not a
+        // regular file. It has no effect on reading a regular file.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -3457,6 +3460,29 @@ mod tests {
         assert!(!delete_userlist_entry(&userlist, "alice").unwrap());
         assert_eq!(std::fs::read_to_string(&userlist).unwrap(), "bob:pw\n");
         assert!(!userlist_backup_path(&userlist).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn userlist_edits_refuse_a_fifo_or_symlink_instead_of_reading_it() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Opening a FIFO for reading blocks until a writer appears; both
+        // commands must return an error instead.
+        let fifo = dir.path().join("fifo-users");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(read_userlist_no_follow(&fifo).is_err());
+        assert!(delete_userlist_entry(&fifo, "alice").is_err());
+
+        let real = dir.path().join("users");
+        std::fs::write(&real, "alice:pw\n").unwrap();
+        let link = dir.path().join("link-users");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_userlist_no_follow(&link).is_err());
+        assert!(delete_userlist_entry(&link, "alice").is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "alice:pw\n");
     }
 
     #[test]
