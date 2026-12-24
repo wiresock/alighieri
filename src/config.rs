@@ -636,11 +636,14 @@ fn parse_config_text(
     source: &ParseSource,
     stack: &mut Vec<PathBuf>,
 ) -> Result<()> {
+    // Tolerate a UTF-8 byte-order mark (editors on Windows add one); left in
+    // place it would glue itself to the first directive.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     while i < lines.len() {
         let lineno = i + 1;
-        let stripped = strip_comment(lines[i]);
+        let stripped = strip_comment(lines[i], lineno)?;
         let trimmed = stripped.trim();
         if trimmed.is_empty() {
             i += 1;
@@ -714,6 +717,9 @@ struct Builder {
     external: Option<IpAddr>,
     proxy_protocol: Option<Vec<Cidr>>,
     socks_methods: Option<Vec<AuthKind>>,
+    /// Which spelling (`socksmethod` or `clientmethod`) last set
+    /// `socks_methods`, to detect the two disagreeing.
+    socks_methods_key: Option<&'static str>,
     connect_timeout: Option<Duration>,
     handshake_timeout: Option<Duration>,
     io_timeout: Option<Duration>,
@@ -939,9 +945,35 @@ fn parse_setting(b: &mut Builder, key: &str, vals: &[String], lineno: usize) -> 
         }
         "socksmethod" | "clientmethod" => {
             // clientmethod is accepted for Dante familiarity; Alighieri performs
-            // authentication at the SOCKS layer, so both populate the offered
-            // method list. The last one wins if both are present.
-            b.socks_methods = Some(parse_methods(vals, lineno)?);
+            // authentication at the SOCKS layer, so both populate the one
+            // offered method list. In Dante they are separate settings, so a
+            // migrated config can carry both with different values — and a
+            // `clientmethod: none` after `socksmethod: username` would switch
+            // authentication off. Refuse that rather than let the later line
+            // win silently.
+            let methods = parse_methods(vals, lineno)?;
+            let alias = if key == "clientmethod" {
+                "clientmethod"
+            } else {
+                "socksmethod"
+            };
+            if let (Some(previous), Some(previous_alias)) =
+                (b.socks_methods.as_ref(), b.socks_methods_key)
+            {
+                if previous_alias != alias && *previous != methods {
+                    return Err(cfg_err(
+                        lineno,
+                        &format!(
+                            "'{alias}' conflicts with the earlier '{previous_alias}': both set \
+                             the SOCKS authentication methods here (Alighieri has no \
+                             separate client-level method), so give them the same value \
+                             or keep only 'socksmethod'"
+                        ),
+                    ));
+                }
+            }
+            b.socks_methods = Some(methods);
+            b.socks_methods_key = Some(alias);
         }
         "connecttimeout" | "connect.timeout" => {
             b.connect_timeout = Some(Duration::from_secs(parse_nonzero_secs(
@@ -1551,7 +1583,7 @@ fn gather_block(lines: &[&str], start: usize) -> Result<(Vec<String>, usize)> {
     let mut opened = false;
     let mut i = start;
     while i < lines.len() {
-        let stripped = strip_comment(lines[i]);
+        let stripped = strip_comment(lines[i], i + 1)?;
         let spaced = stripped.replace('{', " { ").replace('}', " } ");
         let line_tokens: Vec<&str> = spaced.split_whitespace().collect();
         for (j, tok) in line_tokens.iter().enumerate() {
@@ -1616,6 +1648,7 @@ fn parse_rule(tokens: &[String], lineno: usize) -> Result<Rule> {
     let mut methods: Vec<AuthKind> = Vec::new();
     let mut bandwidth: Option<RateLimit> = None;
 
+    let mut seen: Vec<String> = Vec::new();
     let mut idx = 0;
     while idx < body.len() {
         let key = body[idx].trim_end_matches(':').to_ascii_lowercase();
@@ -1624,6 +1657,36 @@ fn parse_rule(tokens: &[String], lineno: usize) -> Result<Rule> {
         while idx < body.len() && !is_known_body_key(&body[idx]) {
             vals.push(body[idx].clone());
             idx += 1;
+        }
+        // A repeated directive used to replace the earlier one silently, so a
+        // rule meant to cover two selectors (`to: A` … `to: B`) covered only the
+        // last — for a block rule, leaving the first destination open. A rule
+        // holds one of each; several selectors need several rules.
+        if is_known_body_key(&key) {
+            if seen.contains(&key) {
+                return Err(cfg_err(
+                    lineno,
+                    &format!(
+                        "'{key}' is given more than once in this rule; \
+                         a rule takes one '{key}', so use a separate rule for each"
+                    ),
+                ));
+            }
+            seen.push(key.clone());
+        }
+        // A `client` rule is matched on addresses alone: it runs before the
+        // SOCKS negotiation, when no method, command or protocol is known yet.
+        // These selectors were accepted there and ignored, so a rule that
+        // looked restricted matched everything.
+        if scope == Scope::Client && matches!(key.as_str(), "method" | "command" | "protocol") {
+            return Err(cfg_err(
+                lineno,
+                &format!(
+                    "'{key}' is only valid in a socks rule; a client rule matches on \
+                     'from' and 'to' only (set authentication with 'socksmethod' \
+                     and a socks rule's 'method')"
+                ),
+            ));
         }
         match key.as_str() {
             "from" => from = Some(parse_addr_spec(&vals, lineno, false)?),
@@ -1637,7 +1700,25 @@ fn parse_rule(tokens: &[String], lineno: usize) -> Result<Rule> {
                 }
                 bandwidth = Some(parse_byte_rate_limit(&vals, lineno, "bandwidth")?);
             }
-            "log" => { /* accepted for familiarity; per-rule logging is implicit */ }
+            // Accepted for Dante familiarity; per-rule logging is implicit. The
+            // values are still checked: `log:` collects every token up to the
+            // next directive, so without this a mistyped or misplaced directive
+            // after it (`log: connect comand: bind`) was swallowed as a log
+            // value and the restriction it was meant to add never applied.
+            "log" => {
+                for value in &vals {
+                    if !is_dante_log_value(value) {
+                        return Err(cfg_err(
+                            lineno,
+                            &format!(
+                                "unknown log value '{value}' (expected connect, disconnect, \
+                                 data, error, ioop or tcpinfo; if this was meant as a rule \
+                                 directive, it is not one Alighieri knows)"
+                            ),
+                        ));
+                    }
+                }
+            }
             other => {
                 return Err(cfg_err(
                     lineno,
@@ -1689,6 +1770,14 @@ fn unquote_rule_name(name: &str, lineno: usize) -> Result<String> {
         return Err(cfg_err(lineno, "quoted rule name is missing opening quote"));
     }
     Ok(name.to_string())
+}
+
+/// The values Dante accepts for a rule's `log:` directive.
+fn is_dante_log_value(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "connect" | "disconnect" | "data" | "error" | "ioop" | "tcpinfo"
+    )
 }
 
 fn is_known_body_key(tok: &str) -> bool {
@@ -2002,10 +2091,31 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Strips a `#` comment from a line, respecting nothing fancy (no quoting).
-fn strip_comment(line: &str) -> &str {
-    match line.find('#') {
-        Some(pos) => &line[..pos],
-        None => line,
+///
+/// A `#` starts a comment wherever it appears, so a value cannot contain one.
+/// A `#` glued to the end of a value (`userlist: /etc/alighieri/users#prod`)
+/// is therefore refused rather than treated as a comment: silently cutting
+/// the value there would point the setting at something else. Only a `#` at
+/// the start of the line, after whitespace, or after a brace is a comment.
+fn strip_comment(line: &str, lineno: usize) -> Result<&str> {
+    let Some(pos) = line.find('#') else {
+        return Ok(line);
+    };
+    let before = &line[..pos];
+    match before.chars().next_back() {
+        None => Ok(before),
+        Some(c) if c.is_whitespace() || c == '{' || c == '}' => Ok(before),
+        Some(_) => {
+            let value = before.split_whitespace().next_back().unwrap_or(before);
+            Err(cfg_err(
+                lineno,
+                &format!(
+                    "'#' directly after '{value}' would start a comment and cut the \
+                     value short; put a space before a comment (a value cannot \
+                     contain '#')"
+                ),
+            ))
+        }
     }
 }
 
@@ -2799,6 +2909,147 @@ socks pass {
             "internal: 0.0.0.0 port = 1080\nclient pass { from: 0.0.0.0/0 to: .example.com }"
         )
         .is_err());
+    }
+
+    #[test]
+    fn mistyped_ip_address_is_not_accepted_as_a_hostname_pattern() {
+        // These used to parse as hostname patterns that can never match, so a
+        // block rule written with a typo silently blocked nothing.
+        for addr in [
+            "127.0.0.256",
+            "127.0.01.9",
+            "127.0.0",
+            "2130706433",
+            "10.0.0.0.1",
+        ] {
+            let err = Config::parse(&format!(
+                "internal: 0.0.0.0 port = 1080\nsocks block {{ to: {addr} }}"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("mistyped IP address"),
+                "{addr}: got {err}"
+            );
+        }
+        // Real hostnames with digits still parse.
+        for host in [
+            "example.com",
+            ".example.com",
+            "1.example.com",
+            "host1",
+            "3com.net",
+        ] {
+            Config::parse(&format!(
+                "internal: 0.0.0.0 port = 1080\nsocks pass {{ to: {host} }}"
+            ))
+            .unwrap_or_else(|e| panic!("{host}: {e}"));
+        }
+    }
+
+    #[test]
+    fn rule_log_values_are_validated() {
+        // `log:` collects every token up to the next directive. Unvalidated, a
+        // mistyped or foreign directive after it was swallowed as a log value.
+        for body in [
+            "log: connect error socksmethod: username",
+            "log: connect comand: bind",
+            "command: connect log: conect",
+        ] {
+            let err = Config::parse(&format!(
+                "internal: 0.0.0.0 port = 1080\nsocks pass {{ {body} }}"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unknown log value"),
+                "{body}: {err}"
+            );
+        }
+        Config::parse(
+            "internal: 0.0.0.0 port = 1080\n\
+             socks pass { log: connect disconnect error data ioop tcpinfo command: connect }",
+        )
+        .unwrap();
+        Config::parse("internal: 0.0.0.0 port = 1080\nclient pass { log: error }").unwrap();
+    }
+
+    #[test]
+    fn repeated_rule_directive_is_rejected() {
+        // Last-wins used to drop the first selector: this rule blocked only
+        // 10.0.0.0/8 and left loopback open.
+        for body in [
+            "to: 127.0.0.0/8 to: 10.0.0.0/8",
+            "from: 10.0.0.0/8 from: 192.168.0.0/16",
+            "command: connect command: udpassociate",
+            "log: error log: connect",
+        ] {
+            let err = Config::parse(&format!(
+                "internal: 0.0.0.0 port = 1080\nsocks block {{ {body} }}"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("more than once"), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn socks_only_selectors_are_rejected_in_a_client_rule() {
+        // A client rule matches on addresses only; these were accepted and
+        // ignored, so the rule matched more than it appeared to.
+        for body in ["method: username", "command: connect", "protocol: tcp"] {
+            let err = Config::parse(&format!(
+                "internal: 0.0.0.0 port = 1080\nclient pass {{ from: 0.0.0.0/0 {body} }}"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("only valid in a socks rule"),
+                "{body}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn clientmethod_cannot_silently_override_socksmethod() {
+        // In Dante these are separate settings; here both set the one method
+        // list, so `clientmethod: none` after `socksmethod: username` would
+        // turn authentication off.
+        for text in [
+            "socksmethod: username\nclientmethod: none",
+            "clientmethod: none\nsocksmethod: username",
+        ] {
+            let err = Config::parse(&format!(
+                "internal: 0.0.0.0 port = 1080\nuserlist: /nonexistent\n{text}"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("conflicts with"), "{text}: {err}");
+        }
+        // Agreeing values, or either spelling alone, still load.
+        let cfg =
+            Config::parse("internal: 0.0.0.0 port = 1080\nclientmethod: none\nsocksmethod: none")
+                .unwrap();
+        assert_eq!(cfg.socks_methods, vec![AuthKind::None]);
+        let cfg = Config::parse("internal: 0.0.0.0 port = 1080\nclientmethod: none").unwrap();
+        assert_eq!(cfg.socks_methods, vec![AuthKind::None]);
+    }
+
+    #[test]
+    fn comment_marker_glued_to_a_value_is_rejected() {
+        // `#` starts a comment anywhere, so this used to load with the path cut
+        // to `/etc/alighieri/users`.
+        let err =
+            Config::parse("internal: 0.0.0.0 port = 1080\nlogfile: /var/log/alighieri.log#old")
+                .unwrap_err();
+        assert!(err.to_string().contains("cut the"), "got: {err}");
+        // Ordinary comments — own line, after a value, after a brace — are fine.
+        Config::parse(
+            "# header\ninternal: 0.0.0.0 port = 1080 # trailing\n\
+             socks pass {# open\n  to: 0.0.0.0/0 # any\n}# close\n  # indented",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn config_with_byte_order_mark_parses() {
+        let cfg = Config::parse("\u{feff}internal: 127.0.0.1 port = 1080\n").unwrap();
+        assert_eq!(cfg.internal.port(), 1080);
     }
 
     #[test]

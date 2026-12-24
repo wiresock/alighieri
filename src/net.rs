@@ -333,6 +333,21 @@ impl HostPattern {
         if !labels_valid {
             return Err(format!("'{token}' is not a valid hostname pattern"));
         }
+        // A real hostname never ends in an all-numeric label (no such top-level
+        // domain exists), so a dotted or bare number here is a mistyped IP
+        // address — `127.0.0.256`, `127.0.01.9`, `10.0.0` — not a host. Accepting
+        // it would turn an intended address rule into a hostname rule that can
+        // never match, silently disabling it.
+        if domain
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(format!(
+                "'{token}' looks like a mistyped IP address, not a hostname \
+                 (a hostname cannot end in an all-numeric label)"
+            ));
+        }
         Ok(if suffix {
             HostPattern::Suffix(domain)
         } else {
