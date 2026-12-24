@@ -87,7 +87,7 @@ impl UserDb {
 
     /// Loads credentials from a userlist file.
     pub fn load(path: &Path) -> Result<UserDb> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
+        let text = read_regular_file(path).map_err(|e| {
             Error::Config(format!("failed to read userlist {}: {e}", path.display()))
         })?;
         UserDb::parse(&text)
@@ -565,6 +565,36 @@ fn verify_stored(stored: Option<&StoredCredential>, password: &str) -> bool {
     }
 }
 
+/// Reads `path` as text, refusing anything that is not a regular file.
+///
+/// A userlist path that names a FIFO (or a device) would block the read
+/// forever — on a reload, in a blocking thread that then also keeps the
+/// process from exiting. Opening without blocking and checking the file type
+/// first turns that into an immediate, explained error. Symbolic links to a
+/// regular file are followed, as before.
+fn read_regular_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Without this, opening a FIFO blocks until a writer appears.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// Upper bounds on the Argon2 cost parameters accepted from a userlist. They
 /// sit far above the defaults Alighieri writes (19 MiB, 2 passes, 1 lane) and
 /// above current hardening guidance, while keeping one verification to a
@@ -780,6 +810,35 @@ mod tests {
 
         let db = UserDb::parse("\u{feff}# a comment\nbob:hunter2\n").unwrap();
         assert_eq!(db.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn userlist_that_is_a_fifo_is_refused_instead_of_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("users");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        // Would hang here forever before; the test harness has no timeout, so a
+        // regression shows up as a stuck run rather than a pass.
+        let err = UserDb::load(&fifo).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "got: {err}");
+    }
+
+    #[test]
+    fn userlist_reached_through_a_symlink_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-users");
+        std::fs::write(&real, "alice:s3cr3t\n").unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("users");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(UserDb::load(&link).unwrap().verify("alice", "s3cr3t"));
+        }
+        assert!(UserDb::load(&real).unwrap().verify("alice", "s3cr3t"));
     }
 
     #[test]

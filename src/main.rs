@@ -203,8 +203,31 @@ fn print_help() {
     println!("(e.g. RUST_LOG=debug). The default level is 'info'.");
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long process exit waits for blocking background work (a file read
+/// stuck on an unresponsive mount, say) before leaving it behind.
+const RUNTIME_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("alighieri: failed to start the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(async_main());
+    // Dropping the runtime waits for every blocking task without limit, so one
+    // stuck read (a reload reading a userlist from a hung network mount) would
+    // keep a server that has finished shutting down from ever exiting. Bound
+    // the wait instead.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    code
+}
+
+async fn async_main() -> ExitCode {
     let command = match parse_args() {
         Ok(command) => command,
         Err(e) => {
@@ -1734,7 +1757,10 @@ fn upsert_userlist_entry(
         }
     }
     let _lock = acquire_userlist_lock(userlist).map_err(UserlistMutationError::Update)?;
-    let (existing, existed) = match std::fs::read_to_string(userlist) {
+    // Read through the same no-follow open the backup step uses, so the file
+    // that is parsed here is the file that is backed up and replaced — not
+    // whatever a symlink planted at this path happens to point at.
+    let (existing, existed) = match read_userlist_no_follow(userlist) {
         Ok(text) => (text, true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
         Err(error) => return Err(UserlistMutationError::Read(error)),
@@ -2012,6 +2038,23 @@ fn write_userlist_atomically(
         let _ = std::fs::remove_file(&temp_path);
     }
     result
+}
+
+/// Reads the userlist at `path` without following a symbolic link there, and
+/// only if it is a regular file.
+fn read_userlist_no_follow(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut file = open_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "userlist is not a regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Opens `path` read-only, refusing a final-component symlink: `O_NOFOLLOW` on

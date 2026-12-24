@@ -80,15 +80,15 @@ pub enum Command {
 }
 
 impl Command {
-    /// Decodes a command byte, returning a protocol error for unknown values.
+    /// Decodes a command byte. An unknown value is
+    /// [`Error::CommandNotSupported`], which the connection answers with reply
+    /// `0x07` as RFC 1928 §6 asks, rather than closing without a word.
     pub(crate) fn from_u8(b: u8) -> Result<Command> {
         match b {
             0x01 => Ok(Command::Connect),
             0x02 => Ok(Command::Bind),
             0x03 => Ok(Command::UdpAssociate),
-            other => Err(Error::Protocol(format!(
-                "unknown command byte 0x{other:02x}"
-            ))),
+            _ => Err(Error::CommandNotSupported),
         }
     }
 }

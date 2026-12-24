@@ -531,6 +531,67 @@ socks pass { protocol: tcp command: connect }
 }
 
 #[tokio::test]
+async fn unknown_command_gets_command_not_supported_reply() {
+    // RFC 1928 §6: an unsupported command is answered with reply 0x07, not a
+    // silent close.
+    let (_handle, proxy_addr) = start_proxy().await;
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    handshake_noauth(&mut client).await;
+
+    client
+        .write_all(&[0x05, 0x09, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], 0x05);
+    assert_eq!(reply[1], 0x07, "got reply 0x{:02x}", reply[1]);
+}
+
+#[tokio::test]
+async fn new_connections_are_closed_promptly_while_draining() {
+    // During the shutdown drain nothing serves new connections. They must be
+    // closed at once rather than accepted by the kernel and left to hang, and
+    // the in-flight connection must keep working meanwhile.
+    let echo = start_echo_server().await;
+    let server = std::sync::Arc::new(Server::bind(permissive_config()).await.unwrap());
+    let proxy_addr = server.local_addr().unwrap();
+    let runner = tokio::spawn({
+        let server = server.clone();
+        async move { server.run().await.ok() }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut held = TcpStream::connect(proxy_addr).await.unwrap();
+    handshake_noauth(&mut held).await;
+    request_connect(&mut held, echo).await;
+
+    server.begin_shutdown();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut late = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(3), late.read(&mut byte))
+        .await
+        .expect("a connection arriving during the drain must not hang");
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "expected a close, got {read:?}"
+    );
+
+    held.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    held.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("the drain ends once the in-flight connection closes")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn udp_associate_handshake() {
     let (_handle, proxy_addr) = start_proxy().await;
 

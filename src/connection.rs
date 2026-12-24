@@ -243,10 +243,13 @@ impl Connection {
         {
             Ok(request) => request,
             Err(e) => {
-                // An unknown ATYP is a request-level rejection (RFC 1928 §6),
-                // before any egress is selected. Preserve the existing silent
-                // close for other malformed, incomplete or timed-out input.
-                if matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::Unsupported) {
+                // An unknown ATYP or command is a request-level rejection
+                // (RFC 1928 §6), before any egress is selected. Preserve the
+                // existing silent close for other malformed, incomplete or
+                // timed-out input.
+                if matches!(&e, Error::CommandNotSupported)
+                    || matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::Unsupported)
+                {
                     socks5::write_reply(&mut self.stream, e.to_reply(), socks5::unspecified_v4())
                         .await?;
                 }
@@ -624,23 +627,30 @@ impl Connection {
             rule: RuleInfo::from_decision(&decision),
             tags: TagSet::new(),
         };
+        // How many plugins had `on_flow` started, so `on_flow_end` reaches
+        // exactly those (a deny or timeout stops the chain part-way).
+        let mut consulted = 0;
         let flow_decision = match tokio::time::timeout(
             self.config.handshake_timeout,
-            self.plugins.on_flow(&mut ctx),
+            self.plugins.on_flow_counted(&mut ctx, &mut consulted),
         )
         .await
         {
             Ok(decision) => decision,
             Err(_) => {
                 remote.set_close_reason(crate::rdp::protocol::CloseReason::Cancelled);
-                self.plugins.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+                self.plugins
+                    .on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+                    .await;
                 return Ok(());
             }
         };
         if let FlowDecision::Deny(reason) = flow_decision {
             remote.set_close_reason(crate::rdp::protocol::CloseReason::Cancelled);
             info!(peer = %self.peer, dest = %target, reason, "RDP flow denied by plugin");
-            self.plugins.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+            self.plugins
+                .on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+                .await;
             return Ok(());
         }
         // The current plugin SDK transfers relay ownership when `intercept`
@@ -736,22 +746,31 @@ impl Connection {
         // A deny or timeout is still an end-of-flow: earlier plugins ran `on_flow`
         // and returned `Continue` (allocating per-flow state), so `on_flow_end` must
         // still fire to pair with them.
+        //
+        // `consulted` counts the plugins whose `on_flow` was started, so that
+        // `on_flow_end` reaches exactly those: plugins after a deny (or after the
+        // one that timed out) never saw this flow begin.
+        let mut consulted = 0;
         let flow_decision = match tokio::time::timeout(
             self.config.handshake_timeout,
-            self.plugins.on_flow(&mut ctx),
+            self.plugins.on_flow_counted(&mut ctx, &mut consulted),
         )
         .await
         {
             Ok(flow_decision) => flow_decision,
             Err(_) => {
                 info!(peer = %self.peer, dest = %target, "on_flow timed out; closing");
-                self.plugins.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+                self.plugins
+                    .on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+                    .await;
                 return Ok(());
             }
         };
         if let FlowDecision::Deny(reason) = flow_decision {
             info!(peer = %self.peer, dest = %target, reason, "flow denied by plugin");
-            self.plugins.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+            self.plugins
+                .on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+                .await;
             return Ok(());
         }
 
@@ -1417,6 +1436,10 @@ async fn connect_remote(
     // from low latency than from Nagle coalescing on either leg.
     if let Err(e) = stream.set_nodelay(true) {
         debug!(target = %target, error = %e, "failed to set TCP_NODELAY on outbound socket");
+    }
+    // Likewise detect a destination that vanished without closing.
+    if let Err(e) = crate::util::enable_tcp_keepalive(&stream) {
+        debug!(target = %target, error = %e, "failed to enable TCP keepalive on outbound socket");
     }
     Ok(stream)
 }

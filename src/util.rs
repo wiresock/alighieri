@@ -31,6 +31,26 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Idle time before the kernel starts probing a silent TCP connection, and the
+/// gap between probes.
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(120);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Turns on TCP keepalive for a proxied connection.
+///
+/// A relay with no idle timeout (`iotimeout: 0`, the default) waits on both
+/// peers indefinitely. A peer that vanishes without closing — a host that
+/// loses power, a NAT that drops the mapping — sends nothing more, so without
+/// keepalive its connection would hold a slot and two sockets until restart.
+/// With it the kernel probes the silent peer and fails the socket after a few
+/// unanswered probes. Idle-but-live connections are unaffected.
+pub(crate) fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
+
 /// Displays untrusted text (a client-supplied username, say) safely in a log
 /// line.
 ///
@@ -62,6 +82,17 @@ impl std::fmt::Display for LogSafe<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn keepalive_is_enabled_on_a_connected_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert!(!socket2::SockRef::from(&stream).keepalive().unwrap());
+        enable_tcp_keepalive(&stream).unwrap();
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+    }
 
     #[test]
     fn log_safe_leaves_ordinary_values_untouched() {

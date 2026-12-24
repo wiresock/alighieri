@@ -924,7 +924,22 @@ impl PluginHost {
     /// return [`FlowDecision::Deny`] wins and stops evaluation; tags added by
     /// earlier plugins are preserved (visible to later plugins and the engine).
     pub async fn on_flow(&self, ctx: &mut FlowCtx<'_>) -> FlowDecision {
+        let mut consulted = 0;
+        self.on_flow_counted(ctx, &mut consulted).await
+    }
+
+    /// [`Self::on_flow`], also recording in `consulted` how many plugins had
+    /// their `on_flow` started. The count is advanced *before* each call, so it
+    /// stays correct when the caller cancels this future part-way (the engine
+    /// bounds it with a timeout). Pass it to [`Self::on_flow_end_for`] so the
+    /// end notification reaches exactly the plugins that saw the flow begin.
+    pub(crate) async fn on_flow_counted(
+        &self,
+        ctx: &mut FlowCtx<'_>,
+        consulted: &mut usize,
+    ) -> FlowDecision {
         for plugin in &self.plugins {
+            *consulted += 1;
             if let FlowDecision::Deny(reason) = plugin.on_flow(ctx).await {
                 return FlowDecision::Deny(reason);
             }
@@ -967,11 +982,39 @@ impl PluginHost {
     /// Fans out the best-effort [`Plugin::on_flow_end`] notification to every
     /// plugin.
     pub async fn on_flow_end(&self, ctx: &FlowCtx<'_>, stats: &FlowStats) {
-        for plugin in &self.plugins {
-            plugin.on_flow_end(ctx, stats).await;
+        self.on_flow_end_for(ctx, stats, self.plugins.len()).await;
+    }
+
+    /// Sends [`Plugin::on_flow_end`] to the first `consulted` plugins only —
+    /// those whose `on_flow` ran for this flow (see [`Self::on_flow_counted`]).
+    /// When an earlier plugin denies the flow, or the hook times out, the later
+    /// plugins never saw it begin; an end notification for a flow they do not
+    /// know would break the documented pairing.
+    ///
+    /// Each call is bounded: a plugin that never returns from this best-effort
+    /// hook must not pin the connection slot.
+    pub(crate) async fn on_flow_end_for(
+        &self,
+        ctx: &FlowCtx<'_>,
+        stats: &FlowStats,
+        consulted: usize,
+    ) {
+        for plugin in self.plugins.iter().take(consulted) {
+            if tokio::time::timeout(FLOW_END_TIMEOUT, plugin.on_flow_end(ctx, stats))
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    plugin = plugin.name(),
+                    "plugin on_flow_end did not return in time; continuing without it"
+                );
+            }
         }
     }
 }
+
+/// Longest a single plugin's best-effort `on_flow_end` may run.
+const FLOW_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl std::fmt::Debug for PluginHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1304,6 +1347,85 @@ mod tests {
             Arc::new(DatagramPlugin(DatagramVerdict::Drop)),
         ]);
         assert_eq!(with_drop.on_datagram(&dctx), DatagramVerdict::Drop);
+    }
+
+    #[tokio::test]
+    async fn on_flow_end_reaches_only_plugins_that_saw_the_flow_begin() {
+        // The second plugin denies, so the third never runs `on_flow` and must
+        // not be told the flow ended.
+        struct Counting {
+            begun: Arc<AtomicUsize>,
+            ended: Arc<AtomicUsize>,
+            deny: bool,
+        }
+        #[async_trait]
+        impl Plugin for Counting {
+            fn name(&self) -> &str {
+                "counting"
+            }
+            async fn on_flow(&self, _ctx: &mut FlowCtx<'_>) -> FlowDecision {
+                self.begun.fetch_add(1, Ordering::SeqCst);
+                if self.deny {
+                    FlowDecision::Deny("no")
+                } else {
+                    FlowDecision::Continue
+                }
+            }
+            async fn on_flow_end(&self, _ctx: &FlowCtx<'_>, _stats: &FlowStats) {
+                self.ended.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let counters: Vec<_> = (0..3)
+            .map(|_| (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))))
+            .collect();
+        let host = PluginHost::new(
+            counters
+                .iter()
+                .enumerate()
+                .map(|(index, (begun, ended))| {
+                    Arc::new(Counting {
+                        begun: begun.clone(),
+                        ended: ended.clone(),
+                        deny: index == 1,
+                    }) as Arc<dyn Plugin>
+                })
+                .collect(),
+        );
+
+        let mut ctx = flow_ctx(TagSet::new());
+        let mut consulted = 0;
+        let decision = host.on_flow_counted(&mut ctx, &mut consulted).await;
+        assert!(matches!(decision, FlowDecision::Deny(_)));
+        assert_eq!(consulted, 2);
+        host.on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+            .await;
+
+        let seen: Vec<_> = counters
+            .iter()
+            .map(|(begun, ended)| (begun.load(Ordering::SeqCst), ended.load(Ordering::SeqCst)))
+            .collect();
+        assert_eq!(seen, vec![(1, 1), (1, 1), (0, 0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_on_flow_end_is_bounded() {
+        struct Hangs;
+        #[async_trait]
+        impl Plugin for Hangs {
+            fn name(&self) -> &str {
+                "hangs"
+            }
+            async fn on_flow_end(&self, _ctx: &FlowCtx<'_>, _stats: &FlowStats) {
+                std::future::pending::<()>().await;
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host = PluginHost::new(vec![Arc::new(Hangs), Arc::new(EndCounter(calls.clone()))]);
+        let ctx = flow_ctx(TagSet::new());
+
+        host.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+        // The hung plugin is skipped after its time limit; the next still runs.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
