@@ -17,7 +17,7 @@ Enable the SDK and add Tokio for the host runtime:
 
 ```toml
 [dependencies]
-alighieri = { version = "0.7", features = ["plugins"] }
+alighieri = { version = "0.9", features = ["plugins"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 ```
 
@@ -291,12 +291,14 @@ ends it when the control connection closes or the association idles out.
   association;
 - without association takeover, any `DatagramVerdict::Drop` drops the datagram;
 - `on_flow_end` is a best-effort fan-out and must not be the only place durable
-  audit data is written.
+  audit data is written. It is sent only to plugins whose `on_flow` was called
+  for the flow: when an earlier plugin denies the flow, later plugins see
+  neither hook. Each call is limited to 10 seconds.
 
 An empty host is the fast path. The `plugins` feature is off by default, so a
 stock build includes neither dispatch code nor its optional macro dependency.
 
-Alighieri is pre-1.0. Within a minor release line (for example `0.7.x`),
+Alighieri is pre-1.0. Within a minor release line (for example `0.9.x`),
 patch releases preserve compatibility for the documented SDK, and intentional
 breaking changes require a new minor release. Context and vocabulary types
 are non-exhaustive or opaque so fields, variants, and implementation details

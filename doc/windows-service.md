@@ -115,6 +115,14 @@ so an operating-system shutdown or restart runs the same orderly stop — drain,
 a final log flush, and a clean `Stopped` status — rather than terminating the
 process abruptly.
 
+The service reports `STOP_PENDING` as soon as the first stop request arrives,
+with a wait hint of `shutdown.draintimeout` plus ten seconds, and accepts no
+further controls from then on: a second stop is ignored and a reload is refused
+with `ERROR_SERVICE_CANNOT_ACCEPT_CTRL` (1061). Note that Windows itself limits
+how long services may take during an operating-system shutdown
+(`WaitToKillServiceTimeout`, 5 seconds by default on current versions), so a
+drain longer than that can still be cut short at shutdown.
+
 ## Crash Recovery
 
 The installer configures Service Control Manager recovery actions so the service

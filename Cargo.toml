@@ -121,7 +121,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Glob
 # The `rdp` Win32/COM bindings are generated into src/rdp/windows/bindings.rs
 # (see scripts/generate-rdp-bindings.sh) and call into windows-core. Keep this on
 # the windows-core release line that windows-bindgen in tools/rdp-bindings
-# targets (windows-bindgen 0.102 generates code for windows-core 0.101).
+# targets (windows-bindgen 0.104 generates code for windows-core 0.101).
 windows-core = { version = "0.101", optional = true }
 
 [dev-dependencies]

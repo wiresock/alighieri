@@ -80,7 +80,7 @@ no-auth, LAN username/password, and public ACME-backed SOCKS5-over-TLS profiles:
 alighieri config wizard
 ```
 
-The wizard binds only to loopback, prints a one-time token URL, generates an
+The wizard binds only to loopback, prints a per-run token URL, generates an
 `alighieri.conf`, validates it with the existing parser before writing, writes
 atomically with a backup, and shows the exact run/service commands. Treat this
 as configuration generation rather than remote administration: do not expose

@@ -6,6 +6,130 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [Unreleased]
 
+### Security
+
+- **TLS relays could stall.** The relay never flushed the client-side TLS
+  stream after forwarding data, so the tail of a response could sit in the TLS
+  buffer until more data arrived or the connection closed. Interactive and
+  request/response protocols over `tls.*` listeners could hang. Every forwarded
+  chunk is now flushed.
+- **`0.0.0.0` and `::` are refused as destinations.** On Linux and macOS a
+  connection to the unspecified address reaches the proxy host's own loopback
+  services, which bypassed a `dns.deny: loopback` policy and `block` rules
+  written for `127.0.0.0/8`. CONNECT and UDP to the unspecified address are now
+  always refused, whatever `dns.deny` says.
+- **`ratelimit.authfailurerate` could be bypassed with parallel connections.**
+  The limit was only checked when a connection was accepted, so a client could
+  open many connections first and try one password on each. A credential check
+  now reserves its place against the limit before it runs. Each client address
+  is also limited to 8 credential checks in progress at once (further ones
+  wait), so one client can no longer occupy every password-hashing worker and
+  lock out everyone else's logins.
+- **Log forging through usernames.** A username containing a newline or
+  `key=value` text was written to the log unescaped and could fake log records
+  or fields. Such values are now quoted and escaped.
+- **Rule forms that silently failed open are now errors** (see *Changed*).
+- **Argon2 cost parameters in the userlist are bounded** (at most 1 GiB of
+  memory, 64 iterations, 16 lanes). A hash with extreme parameters could make a
+  single login attempt exhaust memory.
+- **DNS oracle for clients with no access.** A destination name was resolved
+  before the rules were consulted, so a client that no rule allows to connect
+  anywhere could still make the proxy resolve names and tell from the reply
+  which exist. A request that no rule could allow is now refused before any
+  lookup.
+- **Configuration wizard:** it now only answers requests addressed to its own
+  loopback URL and refuses form submissions a browser attributes to another
+  site, closing DNS-rebinding and cross-site requests. It saves at most once
+  per run, replaces an existing file only if that file is the path it was
+  started for or is recognisably an Alighieri configuration, and requires the
+  trusted client range to be exactly one network (extra text was written into
+  the generated rule and could widen it). One silent connection no longer
+  blocks the wizard for everyone else.
+- **Windows service data directory ownership is verified.** Hardening applied a
+  protected ACL but did not check that ownership had actually been taken. A
+  standard user who created the directory first stayed its owner and could
+  rewrite the ACL, edit the configuration or userlist, and so run code as the
+  service account. Installation now fails unless every hardened path is owned
+  by Administrators, SYSTEM or the installing account.
+- **Windows service control handler use-after-free.** A control delivered after
+  the first stop request (a second stop, or a reload queued behind it) ran on
+  freed memory. The handler no longer owns any state.
+- Added `SECURITY.md` with how to report a vulnerability.
+
+### Fixed
+
+- A relay that ended with an error reported zero bytes; the bytes forwarded
+  before the error are now counted in metrics, logs and plugin statistics.
+- A destination that accepted data slowly but steadily could be cut off by
+  `iotimeout` in the middle of a large write.
+- Logging to a closed pipe or terminal (`alighieri | head`, a dead log
+  collector) aborted the process. Write failures on the console are now
+  ignored.
+- A failed log rotation (for example a read-only or full directory) stopped all
+  further logging and retried on every record. Logging now continues in the
+  current file and rotation is retried once a minute. A rotation interrupted
+  part-way no longer deletes the oldest log to make room that already exists.
+- Connections that arrived during the shutdown drain were accepted by the
+  kernel and left hanging until the process exited; they are now closed at
+  once.
+- Shutdown could hang forever when a reload was blocked reading the userlist.
+  Process exit is now bounded, and a userlist that is not a regular file (such
+  as a named pipe) is refused instead of blocking.
+- A peer that disappeared without closing its connection held a connection slot
+  indefinitely under the default `iotimeout: 0`. TCP keepalive is now enabled
+  on client and outbound connections (first probe after 2 minutes idle).
+- An unknown SOCKS command is answered with reply `0x07` (command not
+  supported) instead of a silent close.
+- The metrics endpoint did not answer a request without header fields.
+- A userlist or configuration file starting with a UTF-8 byte order mark
+  (written by some Windows editors) lost its first entry or failed to parse.
+- ANSI colour codes were written to log files and pipes; colour is now used
+  only when every console sink is a terminal and `NO_COLOR` is unset.
+- Plugins: `on_flow_end` was sent to plugins whose `on_flow` never ran because
+  an earlier plugin denied the flow. It now reaches only plugins that saw the
+  flow begin, and a plugin that never returns from it no longer holds the
+  connection open.
+- RDP transport: the remote agent now aborts a pending resolve or connect as
+  soon as the client cancels it. Previously a few dozen requests to a
+  slow-resolving name or unreachable address could occupy every agent slot for
+  up to 30 seconds and make unrelated connections fail. Requires the updated
+  `alighieri-rdp-agent.exe` on the remote machine.
+- RDP transport: `dns.tryall` now tries the remaining resolved addresses after
+  one of them times out, as direct egress does.
+- RDP transport: a request arriving at the stream limit while a cancelled
+  stream awaits acknowledgement now waits for the slot instead of failing.
+- Windows service: the first stop request now reports `STOP_PENDING` at once,
+  with a wait hint that covers `shutdown.draintimeout`, so the Service Control
+  Manager no longer treats a long drain as a hang or delivers further controls.
+- Configuration wizard: an IPv6 listen address or trusted range produced a
+  configuration that denied every client; these are now rejected with an
+  explanation. Userlist and log paths from an imported configuration are no
+  longer moved next to a new output path.
+INSTALLER_FIXED
+### Changed
+
+- **Configurations that were accepted but did not mean what they said now fail
+  to load.** Run `alighieri --check <config>` before upgrading:
+  - a directive given twice in one rule (the last one silently won, so a
+    second `from:` replaced the first);
+  - `method`, `command` or `protocol` in a `client` rule (they were ignored,
+    so the rule matched more than written);
+  - `clientmethod` and `socksmethod` set to different values (the later line
+    silently replaced the earlier);
+  - a `#` in the middle of a value, such as `logfile: /var/log/a#1.log`
+    (everything after it was dropped as a comment); a comment must start the
+    line or follow whitespace;
+  - an unknown value after `log:` in a rule (a misspelt directive on the same
+    line was swallowed as a log value);
+  - a rule hostname whose last label is all digits, such as `10.0.0.300`
+    (a mistyped IP address was treated as a hostname that never matches).
+- On Unix the soft open-file limit is raised at start-up towards the hard
+  limit when it is too low for `maxconnections` (each connection needs up to
+  three descriptors), with a warning if the hard limit is still too low.
+  Previously the default limit of 1024 was exhausted at about a third of the
+  default `maxconnections`.
+INSTALLER_CHANGED
+
 ## [0.9.0] - 2026-12-16
 
 ### Security
