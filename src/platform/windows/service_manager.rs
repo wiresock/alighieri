@@ -380,11 +380,12 @@ fn prepare_service_directories(config_path: &Path) -> ServiceCliResult<()> {
     // secured, abort rather than run a service whose config a standard user can
     // rewrite — the very escalation this guards against. Hardening fails in
     // exactly the hostile case (a standard user pre-created the directory with a
-    // DACL the installer cannot rewrite), so warn-and-continue would fail open
-    // there; the common fresh install (we create and own the directory) is
-    // unaffected. A genuinely exotic environment that cannot apply the DACL
-    // surfaces as an install error to investigate, not a silently insecure
-    // service.
+    // DACL the installer cannot rewrite, or one that lets it rewrite the DACL but
+    // not take the ownership the user would otherwise keep), so warn-and-continue
+    // would fail open there; the common fresh install (we create and own the
+    // directory) is unaffected. A genuinely exotic environment that cannot apply
+    // the DACL surfaces as an install error to investigate, not a silently
+    // insecure service.
     if let Err(e) = harden_directory_dacl(&base) {
         // `InvalidData` is the no-follow handle check reporting a reparse point —
         // the base swapped for a symlink after `fail_if_reparse_point` above, or a
@@ -444,14 +445,20 @@ fn fail_if_reparse_point(path: &Path) -> ServiceCliResult<()> {
 /// cannot. Applies the protected DACL to the base, then walks and re-secures
 /// existing children: a re-install over an unhardened directory does not retro-
 /// actively update children's stored ACLs through the parent's new inheritable
-/// ACEs, so each must be reset explicitly. Fails closed: any failure to secure
-/// the base *or* an existing child (it cannot be enumerated, inspected, or have
-/// its ACL reset), and any unexpected reparse point under the tree, is returned
-/// so the caller aborts the install. An unsecured data directory — or a stale,
-/// still-permissive config/userlist left under it — is the privilege-escalation
-/// surface this exists to close, so leaving one in place is not acceptable. The
-/// sole non-fatal case is a child that vanished mid-walk (it is simply gone).
+/// ACEs, so each must be reset explicitly. Each path must also end up owned by
+/// a trusted account (see `secure_path_acl`), since an owner can rewrite the
+/// DACL whatever it says. Fails closed: any failure to secure the base *or* an
+/// existing child (it cannot be enumerated, inspected, have its ACL reset, or be
+/// left with a trusted owner), and any unexpected reparse point under the tree,
+/// is returned so the caller aborts the install. An unsecured data directory —
+/// or a stale, still-permissive config/userlist left under it — is the
+/// privilege-escalation surface this exists to close, so leaving one in place is
+/// not acceptable. The sole non-fatal case is a child that vanished mid-walk (it
+/// is simply gone).
 fn harden_directory_dacl(base: &Path) -> std::io::Result<()> {
+    // Best-effort, before any path is opened: lets an elevated installer take
+    // ownership even where the existing DACL withholds `WRITE_OWNER` from it.
+    enable_take_ownership_privilege();
     secure_path_acl(base)?;
     secure_existing_children(base, 0)?;
     Ok(())
@@ -554,8 +561,9 @@ fn secure_existing_children(dir: &Path, depth: usize) -> std::io::Result<()> {
 /// window in which a racing standard user could open a handle that survives the
 /// later hardening. If `base` already exists this is a no-op (the caller hardens
 /// the existing directory); any other failure propagates so the install fails
-/// closed. The owner is left as the creator and `secure_path_acl` takes ownership
-/// afterward — setting owner at create time would need elevation the SDDL omits.
+/// closed. The owner is left as the creator; `secure_path_acl` takes ownership
+/// afterward and verifies the result — setting owner at create time would need
+/// elevation the SDDL omits.
 fn create_secure_base_dir(base: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{LocalFree, ERROR_ALREADY_EXISTS};
@@ -623,14 +631,304 @@ fn create_secure_base_dir(base: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A SID copied into an owned buffer, so it can outlive the token information or
+/// security descriptor it was read from. Invariant: always holds a valid SID
+/// (it is only built by a successful `CopySid`/`CreateWellKnownSid`). `u32`
+/// storage gives the alignment of the `SID` structure, and
+/// `SECURITY_MAX_SID_SIZE` bounds the size of every valid SID.
+struct OwnedSid([u32; OwnedSid::WORDS]);
+
+impl OwnedSid {
+    const WORDS: usize = (windows_sys::Win32::Security::SECURITY_MAX_SID_SIZE as usize).div_ceil(4);
+
+    /// Copies the SID at `sid`.
+    ///
+    /// # Safety
+    ///
+    /// `sid` must point to a valid SID.
+    unsafe fn copy_from(sid: windows_sys::Win32::Security::PSID) -> std::io::Result<Self> {
+        use windows_sys::Win32::Security::CopySid;
+
+        let mut copy = Self([0; Self::WORDS]);
+        // SAFETY: the destination is writable for the byte length passed and
+        // suitably aligned; the caller guarantees `sid` is a valid SID. `CopySid`
+        // fails rather than write past a destination that is too small.
+        let copied = unsafe {
+            CopySid(
+                std::mem::size_of_val(&copy.0) as u32,
+                copy.0.as_mut_ptr().cast(),
+                sid,
+            )
+        };
+        if copied == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(copy)
+    }
+
+    /// The SID as the pointer type the Win32 SID functions take. They only read
+    /// through it; nothing may write through this pointer.
+    fn as_psid(&self) -> windows_sys::Win32::Security::PSID {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+impl std::fmt::Display for OwnedSid {
+    /// The SID in string form (`S-1-5-...`), which is locale-independent.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+        let mut wide: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `self` holds a valid SID and `wide` is a valid out-pointer. On
+        // success `wide` is a NUL-terminated string allocated with `LocalAlloc`:
+        // it is read only up to its terminator and freed exactly once.
+        let text = unsafe {
+            if ConvertSidToStringSidW(self.as_psid(), &mut wide) == 0 || wide.is_null() {
+                None
+            } else {
+                let mut len = 0;
+                while *wide.add(len) != 0 {
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
+                LocalFree(wide.cast());
+                Some(text)
+            }
+        };
+        f.write_str(text.as_deref().unwrap_or("an unknown SID"))
+    }
+}
+
+/// The user SID of the calling process's token.
+fn current_user_sid() -> std::io::Result<OwnedSid> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// What `TokenUser` returns: a `TOKEN_USER` whose `Sid` pointer refers to the
+    /// SID stored behind it in the same buffer. `repr(C)` with `TOKEN_USER` first
+    /// gives the buffer that structure's alignment, and the tail holds any SID.
+    #[repr(C)]
+    struct TokenUserBuffer {
+        user: TOKEN_USER,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no closing,
+    // and `token` is a valid out-pointer for the opened token handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buffer = TokenUserBuffer {
+        user: TOKEN_USER {
+            User: SID_AND_ATTRIBUTES {
+                Sid: std::ptr::null_mut(),
+                Attributes: 0,
+            },
+        },
+        sid: [0; SECURITY_MAX_SID_SIZE as usize],
+    };
+    let mut returned = 0u32;
+    // SAFETY: `token` is the live token handle opened above with `TOKEN_QUERY`,
+    // closed exactly once below. `buffer` is writable for the size passed and
+    // aligned for `TOKEN_USER`; on success its `Sid` pointer refers to a valid SID
+    // inside `buffer`, which is neither moved nor dropped before that SID is
+    // copied out.
+    unsafe {
+        let sid = if GetTokenInformation(
+            token,
+            TokenUser,
+            std::ptr::from_mut(&mut buffer).cast(),
+            std::mem::size_of::<TokenUserBuffer>() as u32,
+            &mut returned,
+        ) == 0
+        {
+            Err(std::io::Error::last_os_error())
+        } else {
+            OwnedSid::copy_from(buffer.user.User.Sid)
+        };
+        // The outcome (and its error) is captured above, before `CloseHandle` can
+        // clobber the thread error.
+        CloseHandle(token);
+        sid
+    }
+}
+
+/// Best-effort: enables `SeTakeOwnershipPrivilege` on the process token.
+///
+/// The privilege is what lets an administrator open an object for `WRITE_OWNER`
+/// when its DACL does not grant that right — exactly what a standard user who
+/// pre-created the data directory would withhold to stay its owner. Elevated
+/// administrators hold the privilege but it is disabled by default. Every failure
+/// is ignored: a caller that does not hold it (a non-elevated account) simply
+/// keeps the access the DACL grants, and `secure_path_acl` still refuses to leave
+/// an untrusted owner behind. It stays enabled for the rest of this short-lived
+/// CLI process; it only affects opens that explicitly request `WRITE_OWNER`,
+/// which `secure_path_acl` alone does.
+fn enable_take_ownership_privilege() {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: standard Win32 token calls. `GetCurrentProcess` returns a
+    // pseudo-handle that needs no closing; `token` and `luid` are valid
+    // out-pointers; `SE_TAKE_OWNERSHIP_NAME` is a NUL-terminated wide string;
+    // `privileges` is a fully initialised one-entry `TOKEN_PRIVILEGES` that
+    // outlives the call, and no previous state is requested (null buffer of
+    // length 0). The token handle is closed exactly once.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return;
+        }
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        if LookupPrivilegeValueW(std::ptr::null(), SE_TAKE_OWNERSHIP_NAME, &mut luid) != 0 {
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // Succeeds with `ERROR_NOT_ALL_ASSIGNED` when the token does not hold
+            // the privilege; either way there is nothing further to do here.
+            AdjustTokenPrivileges(
+                token,
+                0,
+                &privileges,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        CloseHandle(token);
+    }
+}
+
+/// Whether `owner` may own a hardened service path: `BUILTIN\Administrators`,
+/// `NT AUTHORITY\SYSTEM`, or `caller` — the user running this process.
+///
+/// An object's owner implicitly keeps `READ_CONTROL | WRITE_DAC` whatever the
+/// DACL says, so any other owner could simply rewrite the protected DACL later.
+/// Accepting the caller is not an escalation (it already holds the owner's
+/// rights, and is the account performing the hardening); it is what lets a
+/// non-elevated account, which cannot assign ownership to `Administrators`,
+/// harden a directory of its own.
+fn is_trusted_owner(owner: &OwnedSid, caller: Option<&OwnedSid>) -> bool {
+    use windows_sys::Win32::Security::{
+        EqualSid, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+
+    // SAFETY: an `OwnedSid` always holds a valid SID, and these functions only
+    // read the SIDs they are given.
+    unsafe {
+        IsWellKnownSid(owner.as_psid(), WinBuiltinAdministratorsSid) != 0
+            || IsWellKnownSid(owner.as_psid(), WinLocalSystemSid) != 0
+            || caller.is_some_and(|caller| EqualSid(owner.as_psid(), caller.as_psid()) != 0)
+    }
+}
+
+/// Reads the owner of the object behind `handle`, which must be a live handle
+/// opened with `READ_CONTROL`. `None` means the object has no valid owner SID.
+fn read_owner(handle: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<Option<OwnedSid>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut psd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `handle` is live (caller contract) and the out-pointers are valid.
+    // On success `psd` is a descriptor allocated with `LocalAlloc` and `owner`
+    // points into it, so the SID is validated and copied out before the single
+    // `LocalFree` that releases the descriptor.
+    unsafe {
+        let rc = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut psd,
+        );
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+        let copy = if owner.is_null() || IsValidSid(owner) == 0 {
+            Ok(None)
+        } else {
+            OwnedSid::copy_from(owner).map(Some)
+        };
+        LocalFree(psd);
+        copy
+    }
+}
+
+/// Reads `path`'s owner back through `handle` (see `read_owner`) and fails with
+/// `PermissionDenied` unless it is a trusted one (see `is_trusted_owner`).
+///
+/// This is what makes the DACL-only fallbacks in `secure_path_acl` safe: applying
+/// the protected DACL "succeeds" even when ownership could not be taken, yet a
+/// foreign owner — say the standard user who pre-created the data directory —
+/// could undo it at will, edit the config or userlist, and run code as the
+/// service account.
+fn verify_trusted_owner(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    path: &Path,
+) -> std::io::Result<()> {
+    let owner = read_owner(handle)?;
+    // If the caller's own SID cannot be determined, fail closed: only
+    // Administrators and SYSTEM are then accepted.
+    let caller = current_user_sid().ok();
+    if owner
+        .as_ref()
+        .is_some_and(|owner| is_trusted_owner(owner, caller.as_ref()))
+    {
+        return Ok(());
+    }
+    let owner = owner.map_or_else(|| "no valid owner".to_owned(), |owner| owner.to_string());
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is owned by another account ({owner}) and its ownership could not be taken; \
+             its owner can rewrite its permissions at any time. Remove it, or have an \
+             administrator take ownership of it, before installing",
+            path.display()
+        ),
+    ))
+}
+
 /// Sets `path`'s owner to `Administrators` and a protected DACL (granting only
 /// `SYSTEM`/`Administrators` Full and `LocalService` Modify), operating on a
 /// handle opened **without following reparse points** so a symlink/junction a
 /// standard user may have planted in `ProgramData` cannot redirect the change
 /// onto a target outside the data directory (a TOCTOU). Taking ownership keeps a
 /// pre-creating user from staying owner and later rewriting the DACL; it needs
-/// elevation, so if it is refused the protected DACL is still applied on its own
-/// (the essential protection). SIDs (not names) keep this locale-independent.
+/// elevation, so if it is refused the protected DACL is still applied on its
+/// own. That fallback is only sufficient when the path already has a trusted
+/// owner — as when a non-elevated account hardens a directory of its own — so
+/// the owner is read back on every path and anything else fails with
+/// `PermissionDenied` (see `verify_trusted_owner`). SIDs (not names) keep this
+/// locale-independent.
 fn secure_path_acl(path: &Path) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -667,7 +965,8 @@ fn secure_path_acl(path: &Path) -> std::io::Result<()> {
     // opens the link itself rather than its target. Prefer a handle that can also
     // take ownership, but fall back to `WRITE_DAC` alone when taking ownership is
     // not permitted (an unprivileged caller has implicit `WRITE_DAC` over an owned
-    // object but not `WRITE_OWNER`): the protected DACL is the essential lock-out.
+    // object but not `WRITE_OWNER`). The fallback leaves the owner as it was, so
+    // it only succeeds if the owner check at the end accepts that owner.
     let open = |access: u32| {
         std::fs::OpenOptions::new()
             .access_mode(access)
@@ -726,7 +1025,7 @@ fn secure_path_acl(path: &Path) -> std::io::Result<()> {
         let dacl_only = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
         // With the owner handle, set owner + protected DACL; if setting the owner
         // is still refused, or we only have the DACL handle, apply just the
-        // protected DACL — what actually locks out standard users.
+        // protected DACL — which locks out everyone but the owner, verified below.
         let mut rc = if with_owner {
             SetSecurityInfo(
                 raw as _,
@@ -756,7 +1055,11 @@ fn secure_path_acl(path: &Path) -> std::io::Result<()> {
             return Err(std::io::Error::from_raw_os_error(rc as i32));
         }
     }
-    Ok(())
+    // Whichever branch applied the descriptor, do not trust that the owner is now
+    // `Administrators`: read it back from the same handle (it holds
+    // `READ_CONTROL`, so the DACL just applied cannot deny this) and fail closed
+    // on an owner that could rewrite that DACL.
+    verify_trusted_owner(raw as _, path)
 }
 
 fn write_config_marker(config_path: &Path) -> ServiceCliResult<()> {
@@ -1829,6 +2132,154 @@ mod tests {
             std::collections::BTreeSet::from(["SY", "BA", "LS"]),
             "DACL trustees must be exactly SYSTEM/Administrators/LocalService: {sddl}"
         );
+    }
+
+    /// Builds one of the well-known SIDs that need no domain SID.
+    fn well_known_sid(kind: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE) -> OwnedSid {
+        use windows_sys::Win32::Security::CreateWellKnownSid;
+
+        let mut sid = OwnedSid([0; OwnedSid::WORDS]);
+        let mut size = std::mem::size_of_val(&sid.0) as u32;
+        // SAFETY: the buffer is writable for `size` bytes (the largest any SID can
+        // be) and aligned for a SID; a null domain SID is valid for these kinds.
+        let created = unsafe {
+            CreateWellKnownSid(
+                kind,
+                std::ptr::null_mut(),
+                sid.0.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        assert_ne!(created, 0, "CreateWellKnownSid({kind}) failed");
+        sid
+    }
+
+    #[test]
+    fn trusted_owner_is_administrators_system_or_the_caller() {
+        use windows_sys::Win32::Security::{
+            WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLocalServiceSid, WinLocalSystemSid,
+            WinWorldSid,
+        };
+        let administrators = well_known_sid(WinBuiltinAdministratorsSid);
+        let system = well_known_sid(WinLocalSystemSid);
+        let users = well_known_sid(WinBuiltinUsersSid);
+        let everyone = well_known_sid(WinWorldSid);
+        let local_service = well_known_sid(WinLocalServiceSid);
+
+        // Administrators and SYSTEM are trusted whoever the caller is.
+        for caller in [None, Some(&users)] {
+            assert!(is_trusted_owner(&administrators, caller));
+            assert!(is_trusted_owner(&system, caller));
+        }
+        // Any other owner is refused: it could rewrite the protected DACL. That
+        // includes the service account itself and the broad groups.
+        for foreign in [&users, &everyone, &local_service] {
+            assert!(!is_trusted_owner(foreign, None));
+            assert!(!is_trusted_owner(foreign, Some(&administrators)));
+        }
+        // ...unless it is the caller, which already holds the owner's rights.
+        // (`users` merely stands in for a caller SID here.)
+        assert!(is_trusted_owner(&users, Some(&users)));
+        assert!(!is_trusted_owner(&everyone, Some(&users)));
+        assert!(!is_trusted_owner(&local_service, Some(&users)));
+    }
+
+    #[test]
+    fn sids_format_in_string_form() {
+        use windows_sys::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
+        assert_eq!(
+            well_known_sid(WinBuiltinAdministratorsSid).to_string(),
+            "S-1-5-32-544"
+        );
+        assert_eq!(well_known_sid(WinLocalSystemSid).to_string(), "S-1-5-18");
+    }
+
+    #[test]
+    fn current_user_sid_is_trusted_only_as_the_caller() {
+        use windows_sys::Win32::Security::{WinBuiltinUsersSid, WinLocalSystemSid};
+        let caller = current_user_sid().expect("the process token's user SID must be readable");
+        let system = well_known_sid(WinLocalSystemSid);
+
+        assert!(is_trusted_owner(&caller, Some(&caller)));
+        // The token user is a user account, never the Administrators group; it is
+        // trusted without the caller rule only if the tests run as SYSTEM itself.
+        let runs_as_system = caller.to_string() == system.to_string();
+        assert_eq!(is_trusted_owner(&caller, None), runs_as_system);
+        assert_eq!(
+            is_trusted_owner(&caller, Some(&well_known_sid(WinBuiltinUsersSid))),
+            runs_as_system
+        );
+    }
+
+    /// Hardens `dir` and then reads the owner of every path in `paths` back
+    /// through an independent handle, asserting each is a trusted one. Skips (see
+    /// `skip_dacl_test_or_panic`) when this account cannot apply the DACL at all.
+    fn harden_and_assert_trusted_owners(dir: &Path, paths: &[&Path]) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        if let Err(e) = harden_directory_dacl(dir) {
+            reset_dacl_for_cleanup(dir);
+            // An OS-level access-denied means this account cannot apply the DACL
+            // (see `harden_directory_dacl_locks_out_standard_users`): skip. The
+            // owner check's own refusal carries no OS error code, and must never
+            // fire for paths the caller itself owns.
+            if e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error().is_some() {
+                skip_dacl_test_or_panic(&format!("this account cannot apply the DACL ({e})"));
+                return;
+            }
+            panic!("hardening paths the caller owns must succeed: {e}");
+        }
+
+        // `READ_CONTROL` is implicit for the owner and granted to Administrators
+        // by the hardened DACL, so the owner stays readable either way.
+        const READ_CONTROL: u32 = 0x0002_0000;
+        let verified: Vec<std::io::Result<()>> = paths
+            .iter()
+            .map(|path| {
+                let handle = std::fs::OpenOptions::new()
+                    .access_mode(READ_CONTROL)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(path)?;
+                verify_trusted_owner(handle.as_raw_handle() as _, path)
+            })
+            .collect();
+        // Restore access before asserting so the temp dir is always removable.
+        for path in paths.iter().rev() {
+            reset_dacl_for_cleanup(path);
+        }
+        for (path, result) in paths.iter().zip(verified) {
+            if let Err(e) = result {
+                panic!("{} must be left with a trusted owner: {e}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn hardening_a_directory_the_caller_owns_leaves_a_trusted_owner() {
+        // A directory this account just created is owned by the account itself
+        // (or by Administrators when elevated). Hardening it must keep working:
+        // elevated it takes ownership for Administrators, and otherwise the
+        // DACL-only fallback leaves the caller as owner, which the owner check
+        // accepts.
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("own-data");
+        std::fs::create_dir(&dir).unwrap();
+
+        harden_and_assert_trusted_owners(&dir, &[&dir]);
+    }
+
+    #[test]
+    fn hardening_leaves_existing_children_with_a_trusted_owner() {
+        // The owner check runs for every re-secured child too, not only the base.
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("own-data");
+        std::fs::create_dir(&dir).unwrap();
+        let child = dir.join("alighieri.conf");
+        std::fs::write(&child, b"# config").unwrap();
+
+        harden_and_assert_trusted_owners(&dir, &[&dir, &child]);
     }
 
     #[test]
