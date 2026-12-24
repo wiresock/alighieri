@@ -14,7 +14,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::debug;
 
@@ -216,6 +216,7 @@ impl ClientHandle {
                 hostname,
                 port,
                 reply,
+                permit,
             }),
         )
         .await
@@ -230,7 +231,6 @@ impl ClientHandle {
                     handle: self.clone(),
                     stream_id,
                     candidates,
-                    permit: Some(permit),
                     finished: false,
                 })
             }
@@ -352,7 +352,6 @@ pub(crate) struct ResolvedTarget {
     handle: ClientHandle,
     stream_id: u32,
     candidates: Vec<SocketAddr>,
-    permit: Option<OwnedSemaphorePermit>,
     finished: bool,
 }
 
@@ -380,7 +379,6 @@ impl ResolvedTarget {
         let mut cancellation = PendingClose::new(&self.handle, self.stream_id);
         let (reply, response) = oneshot::channel();
         let operation = async {
-            let permit = self.permit.take();
             self.handle
                 .inner
                 .commands
@@ -388,19 +386,17 @@ impl ResolvedTarget {
                     stream_id: self.stream_id,
                     address,
                     reply,
-                    permit,
                 })
                 .await
-                .map_err(|_| (MuxError::Unavailable, None))?;
-            response.await.map_err(|_| (MuxError::Unavailable, None))?
+                .map_err(|_| MuxError::Unavailable)?;
+            response.await.map_err(|_| MuxError::Unavailable)?
         };
         match tokio::time::timeout_at(deadline, operation).await {
             Ok(Ok(stream)) => {
                 cancellation.disarm();
                 Ok(stream)
             }
-            Ok(Err((error, returned_permit))) => {
-                self.permit = returned_permit;
+            Ok(Err(error)) => {
                 if matches!(error, MuxError::Remote { .. }) {
                     cancellation.disarm();
                     self.finished = false;
@@ -409,6 +405,29 @@ impl ResolvedTarget {
             }
             Err(_) => Err(MuxError::Timeout),
         }
+    }
+
+    /// Opens one resolved candidate on behalf of `dns.tryall`. The resolved
+    /// stream is reused while every earlier OPEN on it ended with an explicit
+    /// remote error. Once an OPEN was cancelled locally, typically by its
+    /// timeout, that stream is closed with an unknown outcome and can carry
+    /// nothing else, so each further candidate gets a fresh IP-literal stream
+    /// in the same generation. Only addresses the agent returned are accepted
+    /// either way, and every attempt is bounded by its own `timeout`. Callers
+    /// stop at the first success.
+    pub(crate) async fn open_candidate(
+        &mut self,
+        address: SocketAddr,
+        timeout: Duration,
+    ) -> Result<RdpStream, MuxError> {
+        if self.can_retry() {
+            return self.open(address, timeout).await;
+        }
+        let address = canonicalize_address(address);
+        if !self.candidates.contains(&address) {
+            return Err(MuxError::InvalidCandidate(address));
+        }
+        self.handle.open_ip(address, timeout).await
     }
 
     pub(crate) fn can_retry(&self) -> bool {
@@ -430,12 +449,12 @@ enum ClientCommand {
         hostname: String,
         port: u16,
         reply: oneshot::Sender<Result<Vec<SocketAddr>, MuxError>>,
+        permit: OwnedSemaphorePermit,
     },
     Open {
         stream_id: u32,
         address: SocketAddr,
-        reply: oneshot::Sender<Result<RdpStream, (MuxError, Option<OwnedSemaphorePermit>)>>,
-        permit: Option<OwnedSemaphorePermit>,
+        reply: oneshot::Sender<Result<RdpStream, MuxError>>,
     },
     OpenIp {
         stream_id: u32,
@@ -1312,48 +1331,24 @@ where
     Ok((handle, task))
 }
 
-enum OpenReply {
-    Candidate(oneshot::Sender<Result<RdpStream, (MuxError, Option<OwnedSemaphorePermit>)>>),
-    Ip(oneshot::Sender<Result<RdpStream, MuxError>>),
-}
-
-impl OpenReply {
-    fn send_ok(self, stream: RdpStream) {
-        match self {
-            Self::Candidate(reply) => {
-                if let Err(Ok(stream)) = reply.send(Ok(stream)) {
-                    drop(stream);
-                }
-            }
-            Self::Ip(reply) => {
-                if let Err(Ok(stream)) = reply.send(Ok(stream)) {
-                    drop(stream);
-                }
-            }
-        }
-    }
-
-    fn send_err(self, error: MuxError, permit: Option<OwnedSemaphorePermit>) {
-        match self {
-            Self::Candidate(reply) => {
-                let _ = reply.send(Err((error, permit)));
-            }
-            Self::Ip(reply) => {
-                let _ = reply.send(Err(error));
-            }
-        }
-    }
-}
-
+/// One entry of the client's stream table. The entry owns the admission slot
+/// its caller acquired from the first command until the entry is removed, in
+/// every state: a `Closing` tombstone keeps the slot until the peer
+/// acknowledges CLOSE. A caller that holds a slot therefore always finds room,
+/// and the table never holds more than `max_streams` entries.
 enum ClientStreamState {
     Resolving {
         port: u16,
         reply: oneshot::Sender<Result<Vec<SocketAddr>, MuxError>>,
+        permit: Option<OwnedSemaphorePermit>,
     },
-    Resolved(Vec<SocketAddr>),
+    Resolved {
+        candidates: Vec<SocketAddr>,
+        permit: Option<OwnedSemaphorePermit>,
+    },
     Opening {
         candidates: Option<Vec<SocketAddr>>,
-        reply: OpenReply,
+        reply: oneshot::Sender<Result<RdpStream, MuxError>>,
         permit: Option<OwnedSemaphorePermit>,
     },
     Open(StreamRecord),
@@ -1459,8 +1454,11 @@ async fn handle_client_command(
             hostname,
             port,
             reply,
+            permit,
         } => {
             validate_local_stream_id(stream_id)?;
+            // Defence in depth: every entry owns one of the max_streams
+            // slots, so a command that carries a slot always finds room.
             if streams.len() >= limits.max_streams as usize {
                 let _ = reply.send(Err(MuxError::ResourceLimit));
                 return Ok(());
@@ -1476,7 +1474,14 @@ async fn handle_client_command(
             frame
                 .validate()
                 .map_err(|error| MuxError::Protocol(error.to_string()))?;
-            streams.insert(stream_id, ClientStreamState::Resolving { port, reply });
+            streams.insert(
+                stream_id,
+                ClientStreamState::Resolving {
+                    port,
+                    reply,
+                    permit: Some(permit),
+                },
+            );
             if ordered.send(frame).await.is_err() {
                 return Err(MuxError::Unavailable);
             }
@@ -1485,33 +1490,29 @@ async fn handle_client_command(
             stream_id,
             address,
             reply,
-            permit,
         } => {
             let Some(state) = streams.remove(&stream_id) else {
-                let _ = reply.send(Err((
-                    MuxError::InvalidState("OPEN without RESOLVE"),
-                    permit,
-                )));
+                let _ = reply.send(Err(MuxError::InvalidState("OPEN without RESOLVE")));
                 return Ok(());
             };
-            let ClientStreamState::Resolved(candidates) = state else {
+            let ClientStreamState::Resolved { candidates, permit } = state else {
                 streams.insert(stream_id, state);
-                let _ = reply.send(Err((
-                    MuxError::InvalidState("stream is not resolved"),
-                    permit,
-                )));
+                let _ = reply.send(Err(MuxError::InvalidState("stream is not resolved")));
                 return Ok(());
             };
             if !candidates.contains(&address) {
-                streams.insert(stream_id, ClientStreamState::Resolved(candidates));
-                let _ = reply.send(Err((MuxError::InvalidCandidate(address), permit)));
+                streams.insert(
+                    stream_id,
+                    ClientStreamState::Resolved { candidates, permit },
+                );
+                let _ = reply.send(Err(MuxError::InvalidCandidate(address)));
                 return Ok(());
             }
             streams.insert(
                 stream_id,
                 ClientStreamState::Opening {
                     candidates: Some(candidates),
-                    reply: OpenReply::Candidate(reply),
+                    reply,
                     permit,
                 },
             );
@@ -1527,6 +1528,7 @@ async fn handle_client_command(
             permit,
         } => {
             validate_local_stream_id(stream_id)?;
+            // See RESOLVE above: unreachable while every entry owns a slot.
             if streams.len() >= limits.max_streams as usize {
                 drop(permit);
                 let _ = reply.send(Err(MuxError::ResourceLimit));
@@ -1539,7 +1541,7 @@ async fn handle_client_command(
                 stream_id,
                 ClientStreamState::Opening {
                     candidates: None,
-                    reply: OpenReply::Ip(reply),
+                    reply,
                     permit: Some(permit),
                 },
             );
@@ -1566,17 +1568,20 @@ async fn handle_client_command(
                         .await?;
                     return Ok(());
                 }
+                // The tombstone keeps the stream's slot until the peer
+                // acknowledges CLOSE, whatever state was cancelled.
                 let permit = match state {
                     ClientStreamState::Opening { reply, permit, .. } => {
-                        reply.send_err(MuxError::SessionClosed("operation cancelled".into()), None);
-                        permit
-                    }
-                    ClientStreamState::Resolving { reply, .. } => {
                         let _ =
                             reply.send(Err(MuxError::SessionClosed("operation cancelled".into())));
-                        None
+                        permit
                     }
-                    ClientStreamState::Resolved(_) => None,
+                    ClientStreamState::Resolving { reply, permit, .. } => {
+                        let _ =
+                            reply.send(Err(MuxError::SessionClosed("operation cancelled".into())));
+                        permit
+                    }
+                    ClientStreamState::Resolved { permit, .. } => permit,
                     ClientStreamState::Closing(permit) => permit,
                     ClientStreamState::Open(_) => unreachable!(),
                 };
@@ -1609,8 +1614,12 @@ async fn handle_client_frame(
             stream_id,
             addresses,
         } => {
-            let (expected_port, reply) = match streams.remove(&stream_id) {
-                Some(ClientStreamState::Resolving { port, reply }) => (port, reply),
+            let (expected_port, reply, permit) = match streams.remove(&stream_id) {
+                Some(ClientStreamState::Resolving {
+                    port,
+                    reply,
+                    permit,
+                }) => (port, reply, permit),
                 Some(ClientStreamState::Closing(permit)) => {
                     streams.insert(stream_id, ClientStreamState::Closing(permit));
                     return Ok(());
@@ -1635,19 +1644,25 @@ async fn handle_client_frame(
                     code: OpenErrorCode::HostUnreachable,
                     diagnostic: "remote resolution returned no addresses".into(),
                 }));
+            } else if reply.send(Ok(addresses.clone())).is_ok() {
+                streams.insert(
+                    stream_id,
+                    ClientStreamState::Resolved {
+                        candidates: addresses,
+                        permit,
+                    },
+                );
             } else {
-                streams.insert(stream_id, ClientStreamState::Resolved(addresses.clone()));
-                if reply.send(Ok(addresses)).is_err() {
-                    streams.remove(&stream_id);
-                    streams.insert(stream_id, ClientStreamState::Closing(None));
-                    ordered
-                        .send(Frame::Close {
-                            stream_id,
-                            reason: CloseReason::Cancelled,
-                        })
-                        .await
-                        .map_err(|_| MuxError::Unavailable)?;
-                }
+                // The caller is gone. Its queued cancellation finds this
+                // tombstone, which keeps the slot until the peer answers.
+                streams.insert(stream_id, ClientStreamState::Closing(permit));
+                ordered
+                    .send(Frame::Close {
+                        stream_id,
+                        reason: CloseReason::Cancelled,
+                    })
+                    .await
+                    .map_err(|_| MuxError::Unavailable)?;
             }
         }
         Frame::OpenOk {
@@ -1675,7 +1690,8 @@ async fn handle_client_frame(
             );
             record.permit = permit;
             streams.insert(stream_id, ClientStreamState::Open(record));
-            reply.send_ok(stream);
+            // An undelivered stream is dropped here, which closes it normally.
+            let _ = reply.send(Ok(stream));
         }
         Frame::OpenError {
             stream_id,
@@ -1695,11 +1711,12 @@ async fn handle_client_frame(
                     reply,
                     permit,
                 } => {
+                    let _ = reply.send(Err(error));
                     if let Some(candidates) = candidates {
-                        reply.send_err(error, permit);
-                        streams.insert(stream_id, ClientStreamState::Resolved(candidates));
-                    } else {
-                        reply.send_err(error, permit);
+                        streams.insert(
+                            stream_id,
+                            ClientStreamState::Resolved { candidates, permit },
+                        );
                     }
                 }
                 ClientStreamState::Closing(permit) => {
@@ -1824,11 +1841,11 @@ fn fail_client_state(state: ClientStreamState, error: MuxError) {
         ClientStreamState::Resolving { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ClientStreamState::Opening { reply, permit, .. } => {
-            reply.send_err(error, permit);
+        ClientStreamState::Opening { reply, .. } => {
+            let _ = reply.send(Err(error));
         }
         ClientStreamState::Open(record) => record.shared.session_failure(&error),
-        ClientStreamState::Resolved(_) | ClientStreamState::Closing(_) => {}
+        ClientStreamState::Resolved { .. } | ClientStreamState::Closing(_) => {}
     }
 }
 
@@ -1862,7 +1879,6 @@ enum AgentStreamState {
     Resolved(Vec<SocketAddr>),
     Opening { candidates: Option<Vec<SocketAddr>> },
     Open(StreamRecord),
-    Cancelled,
     Closing,
 }
 
@@ -1875,6 +1891,86 @@ enum AgentOperation {
         stream_id: u32,
         result: io::Result<TcpStream>,
     },
+}
+
+impl AgentOperation {
+    fn stream_id(&self) -> u32 {
+        match self {
+            Self::Resolved { stream_id, .. } | Self::Opened { stream_id, .. } => *stream_id,
+        }
+    }
+}
+
+/// The agent's pending resolve/connect tasks. Each one is registered under its
+/// stream so that CLOSE can abort it: a cancelled operation stops counting
+/// against admission at once instead of lingering until its own timeout.
+struct AgentOperations {
+    tasks: JoinSet<AgentOperation>,
+    live: BTreeMap<u32, AbortHandle>,
+}
+
+impl AgentOperations {
+    fn new() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            live: BTreeMap::new(),
+        }
+    }
+
+    fn spawn(
+        &mut self,
+        stream_id: u32,
+        operation: impl Future<Output = AgentOperation> + Send + 'static,
+    ) {
+        let handle = self.tasks.spawn(operation);
+        self.live.insert(stream_id, handle);
+    }
+
+    /// Operations that were neither cancelled nor reaped. Admission counts
+    /// only these, and it caps them at `max_streams`.
+    fn live(&self) -> usize {
+        self.live.len()
+    }
+
+    /// Cancelled tasks the driver has not reaped yet. An aborted task leaves
+    /// the set only once the runtime has dropped it and `join_next` saw it.
+    fn unreaped(&self) -> usize {
+        self.tasks.len().saturating_sub(self.live.len())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    /// Aborts the stream's pending operation, if any. A result that was
+    /// already produced still surfaces from `join_next`; its stream is gone by
+    /// then, so `finish_agent_operation` discards it.
+    fn cancel(&mut self, stream_id: u32) {
+        if let Some(handle) = self.live.remove(&stream_id) {
+            handle.abort();
+        }
+    }
+
+    /// Returns the next finished operation. Aborted tasks are reaped here
+    /// without being reported: they carry no stream ID and their streams were
+    /// already retired. `None` means the set is drained.
+    async fn join_next(&mut self) -> Option<Result<AgentOperation, JoinError>> {
+        loop {
+            match self.tasks.join_next().await? {
+                Ok(operation) => {
+                    self.live.remove(&operation.stream_id());
+                    return Some(Ok(operation));
+                }
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+
+    fn abort_all(&mut self) {
+        self.live.clear();
+        self.tasks.abort_all();
+    }
 }
 
 pub(crate) async fn run_agent_session<T>(mut io: T, policy: AgentPolicy) -> Result<(), MuxError>
@@ -1910,7 +2006,7 @@ async fn drive_agent(
     mut tasks: SessionTasks,
 ) -> Result<(), MuxError> {
     let mut streams = BTreeMap::<u32, AgentStreamState>::new();
-    let mut operations = JoinSet::<AgentOperation>::new();
+    let mut operations = AgentOperations::new();
     let mut relays = JoinSet::<()>::new();
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1967,7 +2063,12 @@ async fn drive_agent(
                     }
                 }
             }
-            Some(frame) = frames.recv() => {
+            // Cancelled operations stay in the task set until they are reaped
+            // above. Admission caps live operations at max_streams; pausing
+            // frame intake while as many cancelled ones await reaping caps the
+            // set at twice that, however fast a peer sends OPEN and CLOSE.
+            // The pause is brief: an aborted task finishes on its next poll.
+            Some(frame) = frames.recv(), if operations.unreaped() < limits.max_streams as usize => {
                 if let Err(error) = session_operation(handle_agent_frame(
                     frame,
                     limits,
@@ -2012,7 +2113,7 @@ async fn handle_agent_frame(
     streams: &mut BTreeMap<u32, AgentStreamState>,
     control: &mpsc::Sender<Frame>,
     ordered: &mpsc::Sender<Frame>,
-    operations: &mut JoinSet<AgentOperation>,
+    operations: &mut AgentOperations,
     ping: &mut Option<(u64, Instant)>,
     highest_stream_id: &mut u32,
     active_relays: usize,
@@ -2029,7 +2130,7 @@ async fn handle_agent_frame(
             }
             register_peer_stream_id(stream_id, highest_stream_id)?;
             if streams.len() >= limits.max_streams as usize
-                || active_relays + operations.len() >= limits.max_streams as usize
+                || active_relays + operations.live() >= limits.max_streams as usize
             {
                 send_open_error(
                     ordered,
@@ -2043,7 +2144,7 @@ async fn handle_agent_frame(
             streams.insert(stream_id, AgentStreamState::Resolving);
             let timeout = policy.resolve_timeout;
             let policy = policy.clone();
-            operations.spawn(async move {
+            operations.spawn(stream_id, async move {
                 let result = resolve_remote(hostname, port, timeout, &policy).await;
                 AgentOperation::Resolved { stream_id, result }
             });
@@ -2087,8 +2188,9 @@ async fn handle_agent_frame(
             };
             // Normal CLOSE can retire its stream record while a relay drains
             // buffered bytes to TCP. Count those relays too, including pending
-            // connects that will create a relay once they complete.
-            if active_relays + operations.len() >= limits.max_streams as usize {
+            // connects that will create a relay once they complete. Cancelled
+            // operations are aborted and can no longer create one.
+            if active_relays + operations.live() >= limits.max_streams as usize {
                 if let Some(candidates) = candidates {
                     streams.insert(stream_id, AgentStreamState::Resolved(candidates));
                 }
@@ -2116,7 +2218,7 @@ async fn handle_agent_frame(
             }
             streams.insert(stream_id, AgentStreamState::Opening { candidates });
             let timeout = policy.connect_timeout;
-            operations.spawn(async move {
+            operations.spawn(stream_id, async move {
                 let result = match tokio::time::timeout(timeout, TcpStream::connect(address)).await
                 {
                     Ok(result) => result,
@@ -2158,7 +2260,8 @@ async fn handle_agent_frame(
                     // A local timeout can race a terminal OPEN_ERROR: the
                     // agent may have already removed the operation when the
                     // queued CLOSE arrives. Acknowledge the stale close so the
-                    // client can retire its Closing tombstone.
+                    // client can retire its Closing tombstone. A repeated
+                    // CLOSE for a retired stream is answered the same way.
                     ordered
                         .send(Frame::Close {
                             stream_id,
@@ -2180,7 +2283,14 @@ async fn handle_agent_frame(
                         .await?;
                 }
                 AgentStreamState::Resolving | AgentStreamState::Opening { .. } => {
-                    streams.insert(stream_id, AgentStreamState::Cancelled);
+                    // Abort the pending work and retire the stream now, so a
+                    // cancelled operation frees its stream and worker slots
+                    // without waiting for its own timeout. An unfinished
+                    // connect is dropped. A resolver call that already
+                    // started cannot be interrupted; it keeps only its DNS
+                    // worker slot until it returns. The ID stays registered,
+                    // so a result that was already produced finds no stream.
+                    operations.cancel(stream_id);
                     ordered
                         .send(Frame::Close {
                             stream_id,
@@ -2197,11 +2307,6 @@ async fn handle_agent_frame(
                         })
                         .await
                         .map_err(|_| MuxError::Unavailable)?;
-                }
-                AgentStreamState::Cancelled => {
-                    // The operation still owns a bounded worker slot until
-                    // completion; duplicate CLOSE must not release it early.
-                    streams.insert(stream_id, AgentStreamState::Cancelled);
                 }
             }
         }
@@ -2237,12 +2342,13 @@ async fn finish_agent_operation(
 ) -> Result<(), MuxError> {
     match operation {
         AgentOperation::Resolved { stream_id, result } => {
+            // CLOSE retires a stream together with its operation. A result
+            // that was produced before the abort took effect finds no entry,
+            // and since stream IDs are never reused it cannot find another
+            // stream's entry either: it is discarded.
             let Some(state) = streams.remove(&stream_id) else {
                 return Ok(());
             };
-            if matches!(state, AgentStreamState::Cancelled) {
-                return Ok(());
-            }
             if !matches!(state, AgentStreamState::Resolving) {
                 return Err(protocol_error("resolution completed in the wrong state"));
             }
@@ -2278,12 +2384,11 @@ async fn finish_agent_operation(
             }
         }
         AgentOperation::Opened { stream_id, result } => {
+            // As above. Dropping the result closes a socket whose connect had
+            // already completed when its stream was cancelled.
             let Some(state) = streams.remove(&stream_id) else {
                 return Ok(());
             };
-            if matches!(state, AgentStreamState::Cancelled) {
-                return Ok(());
-            }
             let AgentStreamState::Opening { candidates } = state else {
                 return Err(protocol_error("connect completed in the wrong state"));
             };
@@ -2932,6 +3037,392 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_candidate_uses_a_fresh_stream_after_a_local_timeout() {
+        let first: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let second: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let unlisted: SocketAddr = "192.0.2.3:443".parse().unwrap();
+        let (local, mut remote) = tokio::io::duplex(128 * 1024);
+        let peer = tokio::spawn(async move {
+            handshake(&mut remote, Role::Agent).await.unwrap();
+            assert!(matches!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Resolve { stream_id: 1, .. }
+            ));
+            let resolved = Frame::ResolveOk {
+                stream_id: 1,
+                addresses: vec![first, second],
+            };
+            protocol::write_frame(&mut remote, &resolved).await.unwrap();
+            // The first candidate is a black hole: it never answers.
+            assert_eq!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Open {
+                    stream_id: 1,
+                    address: first,
+                }
+            );
+            // Its stream is cancelled before anything else is attempted.
+            assert_eq!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Close {
+                    stream_id: 1,
+                    reason: CloseReason::Cancelled,
+                }
+            );
+            let acknowledgement = Frame::Close {
+                stream_id: 1,
+                reason: CloseReason::Normal,
+            };
+            protocol::write_frame(&mut remote, &acknowledgement)
+                .await
+                .unwrap();
+            // The next candidate arrives as an IP-literal OPEN on a new ID.
+            assert_eq!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Open {
+                    stream_id: 3,
+                    address: second,
+                }
+            );
+            let opened = Frame::OpenOk {
+                stream_id: 3,
+                bound_address: "198.51.100.7:50000".parse().unwrap(),
+            };
+            protocol::write_frame(&mut remote, &opened).await.unwrap();
+            remote
+        });
+        let (client, driver) = start_client_session(local).await.unwrap();
+        let mut resolved = client
+            .resolve("example.test", 443, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved
+                .open_candidate(first, Duration::from_millis(50))
+                .await
+                .unwrap_err(),
+            MuxError::Timeout
+        );
+        assert!(!resolved.can_retry());
+        // The fresh-stream path still accepts only what the agent returned.
+        assert_eq!(
+            resolved
+                .open_candidate(unlisted, Duration::from_secs(1))
+                .await
+                .unwrap_err(),
+            MuxError::InvalidCandidate(unlisted)
+        );
+        let stream = resolved
+            .open_candidate(second, Duration::from_secs(1))
+            .await
+            .expect("the remaining candidate must be tried after a local timeout");
+        assert_eq!(stream.stream_id(), 3);
+        let _remote = tokio::time::timeout(Duration::from_secs(1), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn open_candidate_reuses_the_resolved_stream_after_a_remote_error() {
+        let first: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let second: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let (local, mut remote) = tokio::io::duplex(128 * 1024);
+        let peer = tokio::spawn(async move {
+            handshake(&mut remote, Role::Agent).await.unwrap();
+            assert!(matches!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Resolve { stream_id: 1, .. }
+            ));
+            let resolved = Frame::ResolveOk {
+                stream_id: 1,
+                addresses: vec![first, second],
+            };
+            protocol::write_frame(&mut remote, &resolved).await.unwrap();
+            assert_eq!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Open {
+                    stream_id: 1,
+                    address: first,
+                }
+            );
+            let refused = Frame::OpenError {
+                stream_id: 1,
+                code: OpenErrorCode::ConnectionRefused,
+                diagnostic: "refused".into(),
+            };
+            protocol::write_frame(&mut remote, &refused).await.unwrap();
+            assert_eq!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Open {
+                    stream_id: 1,
+                    address: second,
+                }
+            );
+            let opened = Frame::OpenOk {
+                stream_id: 1,
+                bound_address: "198.51.100.7:50000".parse().unwrap(),
+            };
+            protocol::write_frame(&mut remote, &opened).await.unwrap();
+            remote
+        });
+        let (client, driver) = start_client_session(local).await.unwrap();
+        let mut resolved = client
+            .resolve("example.test", 443, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolved
+                .open_candidate(first, Duration::from_secs(1))
+                .await
+                .unwrap_err(),
+            MuxError::Remote {
+                code: OpenErrorCode::ConnectionRefused,
+                ..
+            }
+        ));
+        assert!(resolved.can_retry());
+        let stream = resolved
+            .open_candidate(second, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(stream.stream_id(), 1);
+        assert_eq!(
+            client.inner.slots.available_permits(),
+            protocol::MAX_STREAMS as usize - 1,
+            "a retried candidate must keep using the stream's single slot"
+        );
+        let _remote = tokio::time::timeout(Duration::from_secs(1), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_resolve_keeps_its_slot_until_the_peer_acknowledges() {
+        let address: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let (local, mut remote) = tokio::io::duplex(128 * 1024);
+        let (cancelled, observed) = oneshot::channel();
+        let (acknowledge, proceed) = oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            // Negotiate a single stream so one tombstone fills the table.
+            let mut hello = Hello::new(Role::Agent, 7);
+            hello.max_streams = 1;
+            protocol::write_frame(&mut remote, &Frame::Hello(hello))
+                .await
+                .unwrap();
+            assert!(matches!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Hello(_)
+            ));
+            assert!(matches!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Resolve { stream_id: 1, .. }
+            ));
+            assert_eq!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Close {
+                    stream_id: 1,
+                    reason: CloseReason::Cancelled,
+                }
+            );
+            cancelled.send(()).unwrap();
+            proceed.await.unwrap();
+            let acknowledgement = Frame::Close {
+                stream_id: 1,
+                reason: CloseReason::Normal,
+            };
+            protocol::write_frame(&mut remote, &acknowledgement)
+                .await
+                .unwrap();
+            assert_eq!(
+                protocol::read_frame(&mut remote).await.unwrap(),
+                Frame::Open {
+                    stream_id: 3,
+                    address,
+                }
+            );
+            let opened = Frame::OpenOk {
+                stream_id: 3,
+                bound_address: "198.51.100.7:50000".parse().unwrap(),
+            };
+            protocol::write_frame(&mut remote, &opened).await.unwrap();
+            remote
+        });
+        let (client, driver) = start_client_session(local).await.unwrap();
+        assert!(matches!(
+            client
+                .resolve("example.test", 443, Duration::from_millis(50))
+                .await,
+            Err(MuxError::Timeout)
+        ));
+        observed.await.unwrap();
+        // The peer has not acknowledged CLOSE, so the tombstone still owns the
+        // only slot. The next caller waits for it instead of being admitted
+        // into a full table and refused.
+        assert_eq!(client.inner.slots.available_permits(), 0);
+        let caller = client.clone();
+        let mut next =
+            tokio::spawn(async move { caller.open_ip(address, Duration::from_secs(5)).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut next)
+                .await
+                .is_err(),
+            "the next caller must wait for the tombstone's slot"
+        );
+        acknowledge.send(()).unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .expect("the acknowledged tombstone must release its slot")
+            .unwrap()
+            .expect("a caller that holds a slot must not be refused");
+        assert_eq!(stream.stream_id(), 3);
+        let _remote = tokio::time::timeout(Duration::from_secs(1), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn every_client_tombstone_keeps_its_slot() {
+        let limits = NegotiatedLimits {
+            max_data: 4,
+            receive_window: 8,
+            max_streams: 3,
+        };
+        let address: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let slots = Arc::new(Semaphore::new(limits.max_streams as usize));
+        let permit = || Some(slots.clone().try_acquire_owned().unwrap());
+        // Three ways to abandon a stream before OPEN: cancel a pending
+        // resolve, drop a resolved target, and let RESOLVE_OK find no caller.
+        let (pending, pending_response) = oneshot::channel();
+        let (abandoned, abandoned_response) = oneshot::channel();
+        drop(abandoned_response);
+        let mut streams = BTreeMap::from([
+            (
+                1,
+                ClientStreamState::Resolving {
+                    port: 443,
+                    reply: pending,
+                    permit: permit(),
+                },
+            ),
+            (
+                3,
+                ClientStreamState::Resolved {
+                    candidates: vec![address],
+                    permit: permit(),
+                },
+            ),
+            (
+                5,
+                ClientStreamState::Resolving {
+                    port: 443,
+                    reply: abandoned,
+                    permit: permit(),
+                },
+            ),
+        ]);
+        let (control, _control_rx) = mpsc::channel(1);
+        let (ordered, mut frames) = mpsc::channel(4);
+        let (events, _events_rx) = mpsc::channel(1);
+        let mut ping = None;
+        for stream_id in [1, 3] {
+            handle_client_command(
+                ClientCommand::Close { stream_id },
+                limits,
+                &mut streams,
+                &ordered,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(pending_response.await.unwrap().is_err());
+        handle_client_frame(
+            Frame::ResolveOk {
+                stream_id: 5,
+                addresses: vec![address],
+            },
+            limits,
+            &mut streams,
+            &control,
+            &ordered,
+            &events,
+            &mut ping,
+        )
+        .await
+        .unwrap();
+        for stream_id in [1, 3, 5] {
+            assert_eq!(
+                frames.recv().await,
+                Some(Frame::Close {
+                    stream_id,
+                    reason: CloseReason::Cancelled,
+                })
+            );
+            assert!(matches!(
+                streams.get(&stream_id),
+                Some(ClientStreamState::Closing(Some(_)))
+            ));
+        }
+        // With every slot still owned by a tombstone no caller can acquire
+        // one, so none can reach the full table and be refused.
+        assert_eq!(streams.len(), limits.max_streams as usize);
+        assert_eq!(slots.available_permits(), 0);
+
+        // Each acknowledgement frees exactly one slot and one entry.
+        for (stream_id, released) in [(1, 1), (3, 2), (5, 3)] {
+            handle_client_frame(
+                Frame::Close {
+                    stream_id,
+                    reason: CloseReason::Normal,
+                },
+                limits,
+                &mut streams,
+                &control,
+                &ordered,
+                &events,
+                &mut ping,
+            )
+            .await
+            .unwrap();
+            assert_eq!(slots.available_permits(), released);
+            assert_eq!(streams.len(), limits.max_streams as usize - released);
+        }
+
+        // A caller that now holds a slot is admitted.
+        let (reply, _response) = oneshot::channel();
+        handle_client_command(
+            ClientCommand::Resolve {
+                stream_id: 7,
+                hostname: "example.test".into(),
+                port: 443,
+                reply,
+                permit: slots.clone().try_acquire_owned().unwrap(),
+            },
+            limits,
+            &mut streams,
+            &ordered,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            frames.recv().await,
+            Some(Frame::Resolve { stream_id: 7, .. })
+        ));
+        assert!(matches!(
+            streams.get(&7),
+            Some(ClientStreamState::Resolving { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn full_cancellation_queue_terminates_generation_and_live_streams() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, driver, agent) = sessions().await;
@@ -3194,7 +3685,8 @@ mod tests {
         );
         assert!(resolved.can_retry());
         assert_eq!(resolved.candidates(), candidates);
-        assert!(resolved.permit.is_some());
+        // The resolved stream's slot is still held, by the driver's table.
+        assert_eq!(available_slots, protocol::MAX_STREAMS as usize - 1);
         assert_eq!(client.inner.slots.available_permits(), available_slots);
 
         // Invalid input must neither send OPEN nor cancel the resolved stream:
@@ -3388,7 +3880,14 @@ mod tests {
     #[tokio::test]
     async fn invalid_client_state_transitions_are_rejected() {
         let (reply, _response) = oneshot::channel();
-        let mut streams = BTreeMap::from([(1, ClientStreamState::Resolving { port: 443, reply })]);
+        let mut streams = BTreeMap::from([(
+            1,
+            ClientStreamState::Resolving {
+                port: 443,
+                reply,
+                permit: None,
+            },
+        )]);
         let (control, _control_rx) = mpsc::channel(1);
         let (ordered, _ordered_rx) = mpsc::channel(1);
         let (events, _events_rx) = mpsc::channel(1);
@@ -3441,7 +3940,14 @@ mod tests {
     #[tokio::test]
     async fn resolve_ok_rejects_a_peer_selected_port() {
         let (reply, response) = oneshot::channel();
-        let mut streams = BTreeMap::from([(1, ClientStreamState::Resolving { port: 443, reply })]);
+        let mut streams = BTreeMap::from([(
+            1,
+            ClientStreamState::Resolving {
+                port: 443,
+                reply,
+                permit: None,
+            },
+        )]);
         let (control, _control_rx) = mpsc::channel(1);
         let (ordered, _ordered_rx) = mpsc::channel(1);
         let (events, _events_rx) = mpsc::channel(1);
@@ -3749,6 +4255,20 @@ mod tests {
             .unwrap();
     }
 
+    /// Every remaining operation must have been cancelled: the driver reaps
+    /// aborted tasks without a result and without failing the session.
+    async fn reap_cancelled(operations: &mut AgentOperations) {
+        let reaped = tokio::time::timeout(Duration::from_secs(1), operations.join_next())
+            .await
+            .expect("aborted operations must be reaped promptly");
+        assert!(
+            reaped.is_none(),
+            "a cancelled operation must not report a result"
+        );
+        assert!(operations.is_empty());
+        assert_eq!(operations.unreaped(), 0);
+    }
+
     #[tokio::test]
     async fn repeated_agent_cancel_keeps_pending_operations_bounded() {
         let limits = NegotiatedLimits {
@@ -3756,9 +4276,11 @@ mod tests {
             receive_window: 8,
             max_streams: 1,
         };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
         let mut streams = BTreeMap::from([(1, AgentStreamState::Opening { candidates: None })]);
-        let mut operations = JoinSet::new();
-        operations.spawn(std::future::pending::<AgentOperation>());
+        let mut operations = AgentOperations::new();
+        operations.spawn(1, std::future::pending::<AgentOperation>());
         let (ordered, mut frames) = mpsc::channel(4);
         let (control, _control_rx) = mpsc::channel(1);
         let mut ping = None;
@@ -3782,17 +4304,51 @@ mod tests {
             )
             .await
             .unwrap();
+            // The cancelled connect is released at once. A duplicate CLOSE
+            // finds a retired stream: it is acknowledged like any late CLOSE
+            // and cannot release anything twice.
+            assert!(streams.is_empty());
+            assert_eq!(operations.live(), 0);
+            assert_eq!(operations.unreaped(), 1);
+            assert_eq!(
+                frames.recv().await,
+                Some(Frame::Close {
+                    stream_id: 1,
+                    reason: CloseReason::Normal,
+                })
+            );
+            assert!(frames.try_recv().is_err());
         }
-        assert!(matches!(streams.get(&1), Some(AgentStreamState::Cancelled)));
-        assert!(matches!(frames.recv().await, Some(Frame::Close { .. })));
-        assert!(frames.try_recv().is_err());
-        // Even when the map is empty, an outstanding worker must count against
-        // admission. This also covers completions not yet reaped by the driver.
-        streams.clear();
+        // The aborted task is still unreaped, yet it no longer counts against
+        // admission: the only slot is free for the next OPEN.
         handle_agent_frame(
             Frame::Open {
                 stream_id: 3,
-                address: "192.0.2.1:443".parse().unwrap(),
+                address,
+            },
+            limits,
+            &policy,
+            &mut streams,
+            &control,
+            &ordered,
+            &mut operations,
+            &mut ping,
+            &mut highest,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(frames.try_recv().is_err());
+        assert!(matches!(
+            streams.get(&3),
+            Some(AgentStreamState::Opening { candidates: None })
+        ));
+        assert_eq!(operations.live(), 1);
+        // A live operation still does: admission stays bounded.
+        handle_agent_frame(
+            Frame::Open {
+                stream_id: 5,
+                address,
             },
             limits,
             &policy,
@@ -3809,18 +4365,37 @@ mod tests {
         assert!(matches!(
             frames.recv().await,
             Some(Frame::OpenError {
-                stream_id: 3,
+                stream_id: 5,
                 code: OpenErrorCode::ResourceLimit,
                 ..
             })
         ));
-        assert_eq!(operations.len(), 1);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(operations.live(), 1);
+        handle_agent_frame(
+            Frame::Close {
+                stream_id: 3,
+                reason: CloseReason::Cancelled,
+            },
+            limits,
+            &policy,
+            &mut streams,
+            &control,
+            &ordered,
+            &mut operations,
+            &mut ping,
+            &mut highest,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(frames.recv().await, Some(Frame::Close { .. })));
         assert!(streams.is_empty());
-        operations = JoinSet::new();
+        assert_eq!(operations.live(), 0);
         handle_agent_frame(
             Frame::Open {
-                stream_id: 5,
-                address: "192.0.2.1:443".parse().unwrap(),
+                stream_id: 7,
+                address,
             },
             limits,
             &policy,
@@ -3837,15 +4412,409 @@ mod tests {
         assert!(matches!(
             frames.recv().await,
             Some(Frame::OpenError {
-                stream_id: 5,
+                stream_id: 7,
                 code: OpenErrorCode::ResourceLimit,
                 ..
             })
         ));
         assert!(
-            operations.is_empty(),
+            streams.is_empty() && operations.live() == 0,
             "a draining relay must still count against admission"
         );
+        reap_cancelled(&mut operations).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_agent_operations_do_not_block_a_fresh_open() {
+        let limits = NegotiatedLimits {
+            max_data: 4,
+            receive_window: 8,
+            max_streams: 8,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut streams = BTreeMap::new();
+        let mut operations = AgentOperations::new();
+        let (ordered, mut frames) = mpsc::channel(4);
+        let (control, _control_rx) = mpsc::channel(1);
+        let mut ping = None;
+        let mut highest = 0;
+        let policy = AgentPolicy::default();
+        let pending: Vec<u32> = (0..limits.max_streams).map(|index| 2 * index + 1).collect();
+        let fresh = 2 * limits.max_streams + 3;
+
+        // Fill every slot with pending work, alternating connects and resolves.
+        for &stream_id in &pending {
+            let frame = if stream_id % 4 == 1 {
+                Frame::Open { stream_id, address }
+            } else {
+                Frame::Resolve {
+                    stream_id,
+                    port: address.port(),
+                    hostname: "localhost".into(),
+                }
+            };
+            handle_agent_frame(
+                frame,
+                limits,
+                &policy,
+                &mut streams,
+                &control,
+                &ordered,
+                &mut operations,
+                &mut ping,
+                &mut highest,
+                0,
+            )
+            .await
+            .unwrap();
+            assert!(frames.try_recv().is_err());
+        }
+        assert_eq!(streams.len(), pending.len());
+        assert_eq!(operations.live(), pending.len());
+        handle_agent_frame(
+            Frame::Open {
+                stream_id: fresh - 2,
+                address,
+            },
+            limits,
+            &policy,
+            &mut streams,
+            &control,
+            &ordered,
+            &mut operations,
+            &mut ping,
+            &mut highest,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            frames.recv().await,
+            Some(Frame::OpenError {
+                code: OpenErrorCode::ResourceLimit,
+                ..
+            })
+        ));
+
+        // The client gives up on all of them, as after local timeouts.
+        for &stream_id in &pending {
+            handle_agent_frame(
+                Frame::Close {
+                    stream_id,
+                    reason: CloseReason::Cancelled,
+                },
+                limits,
+                &policy,
+                &mut streams,
+                &control,
+                &ordered,
+                &mut operations,
+                &mut ping,
+                &mut highest,
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                frames.recv().await,
+                Some(Frame::Close {
+                    stream_id,
+                    reason: CloseReason::Normal,
+                })
+            );
+        }
+        assert!(streams.is_empty());
+        assert_eq!(operations.live(), 0);
+        assert_eq!(operations.unreaped(), pending.len());
+
+        // Nothing was reaped yet and no operation timeout has elapsed, but
+        // the agent has room again.
+        handle_agent_frame(
+            Frame::Open {
+                stream_id: fresh,
+                address,
+            },
+            limits,
+            &policy,
+            &mut streams,
+            &control,
+            &ordered,
+            &mut operations,
+            &mut ping,
+            &mut highest,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(
+            frames.try_recv().is_err(),
+            "a fresh OPEN must be admitted after the cancellations"
+        );
+        assert!(matches!(
+            streams.get(&fresh),
+            Some(AgentStreamState::Opening { candidates: None })
+        ));
+        assert_eq!(operations.live(), 1);
+
+        operations.cancel(fresh);
+        reap_cancelled(&mut operations).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_agent_resolve_releases_its_stream_but_not_its_dns_worker() {
+        static TEST_SLOTS: Semaphore = Semaphore::const_new(1);
+        let limits = NegotiatedLimits {
+            max_data: 4,
+            receive_window: 8,
+            max_streams: 1,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut streams = BTreeMap::from([(1, AgentStreamState::Resolving)]);
+        let mut operations = AgentOperations::new();
+        operations.spawn(1, async move {
+            let result = run_dns_lookup(&TEST_SLOTS, move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                Ok(Vec::new())
+            })
+            .await;
+            AgentOperation::Resolved {
+                stream_id: 1,
+                result,
+            }
+        });
+        ready.await.unwrap();
+        let (ordered, mut frames) = mpsc::channel(4);
+        let (control, _control_rx) = mpsc::channel(1);
+        let mut ping = None;
+        let mut highest = 1;
+        let policy = AgentPolicy::default();
+        handle_agent_frame(
+            Frame::Close {
+                stream_id: 1,
+                reason: CloseReason::Cancelled,
+            },
+            limits,
+            &policy,
+            &mut streams,
+            &control,
+            &ordered,
+            &mut operations,
+            &mut ping,
+            &mut highest,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(frames.recv().await, Some(Frame::Close { .. })));
+        assert!(streams.is_empty());
+        assert_eq!(operations.live(), 0);
+
+        // The resolver call cannot be interrupted, but it no longer holds the
+        // stream slot: the only one is free for a new OPEN.
+        handle_agent_frame(
+            Frame::Open {
+                stream_id: 3,
+                address,
+            },
+            limits,
+            &policy,
+            &mut streams,
+            &control,
+            &ordered,
+            &mut operations,
+            &mut ping,
+            &mut highest,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(frames.try_recv().is_err());
+        assert!(matches!(
+            streams.get(&3),
+            Some(AgentStreamState::Opening { candidates: None })
+        ));
+        operations.cancel(3);
+        reap_cancelled(&mut operations).await;
+
+        // The DNS worker slot stays with the blocking job until it returns,
+        // so cancelled lookups remain bounded by the worker limit.
+        assert_eq!(TEST_SLOTS.available_permits(), 0);
+        release.send(()).unwrap();
+        let slot = tokio::time::timeout(Duration::from_secs(1), TEST_SLOTS.acquire())
+            .await
+            .expect("the finished lookup must release its DNS worker slot")
+            .unwrap();
+        drop(slot);
+    }
+
+    #[tokio::test]
+    async fn late_result_for_a_cancelled_agent_stream_is_discarded() {
+        let limits = NegotiatedLimits {
+            max_data: 4,
+            receive_window: 8,
+            max_streams: 2,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        // Stream 1's connect finishes just before its CLOSE is handled, while
+        // stream 3 is still pending.
+        let mut streams = BTreeMap::from([
+            (1, AgentStreamState::Opening { candidates: None }),
+            (3, AgentStreamState::Opening { candidates: None }),
+        ]);
+        let mut operations = AgentOperations::new();
+        operations.spawn(1, async move {
+            AgentOperation::Opened {
+                stream_id: 1,
+                result: Ok(socket),
+            }
+        });
+        operations.spawn(3, std::future::pending::<AgentOperation>());
+        tokio::task::yield_now().await;
+        let (ordered, mut frames) = mpsc::channel(4);
+        let (control, _control_rx) = mpsc::channel(1);
+        let (events, _events_rx) = mpsc::channel(1);
+        let mut relays = JoinSet::new();
+        let mut ping = None;
+        let mut highest = 3;
+        let policy = AgentPolicy::default();
+        handle_agent_frame(
+            Frame::Close {
+                stream_id: 1,
+                reason: CloseReason::Cancelled,
+            },
+            limits,
+            &policy,
+            &mut streams,
+            &control,
+            &ordered,
+            &mut operations,
+            &mut ping,
+            &mut highest,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(frames.recv().await, Some(Frame::Close { .. })));
+
+        let late = tokio::time::timeout(Duration::from_secs(1), operations.join_next())
+            .await
+            .expect("the finished connect must still be reaped")
+            .unwrap()
+            .unwrap();
+        assert_eq!(late.stream_id(), 1);
+        finish_agent_operation(
+            late,
+            limits,
+            &policy,
+            &mut streams,
+            &ordered,
+            &events,
+            &mut relays,
+        )
+        .await
+        .unwrap();
+        assert!(frames.try_recv().is_err(), "no OPEN_OK may follow CLOSE");
+        assert!(relays.is_empty());
+        assert_eq!(streams.len(), 1);
+        assert!(matches!(
+            streams.get(&3),
+            Some(AgentStreamState::Opening { candidates: None })
+        ));
+        assert_eq!(operations.live(), 1);
+        // The connected socket was dropped with the discarded result.
+        let mut byte = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte))
+                .await
+                .expect("the abandoned connection must be closed")
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_session_admits_a_fresh_open_after_every_slot_was_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // With no DNS worker free every lookup stays pending until it is
+        // cancelled, just as a slow resolver would keep it.
+        let dns_workers = DNS_WORKER_SLOTS
+            .acquire_many(protocol::MAX_STREAMS)
+            .await
+            .unwrap();
+        let (mut local, remote) = tokio::io::duplex(128 * 1024);
+        let agent = tokio::spawn(run_agent_session(remote, AgentPolicy::default()));
+        let limits = handshake(&mut local, Role::Local).await.unwrap();
+        let cancelled: Vec<u32> = (0..limits.max_streams).map(|index| 2 * index + 1).collect();
+        let fresh = 2 * limits.max_streams + 1;
+        for &stream_id in &cancelled {
+            let resolve = Frame::Resolve {
+                stream_id,
+                port: 443,
+                hostname: "localhost".into(),
+            };
+            protocol::write_frame(&mut local, &resolve).await.unwrap();
+        }
+        for &stream_id in &cancelled {
+            let close = Frame::Close {
+                stream_id,
+                reason: CloseReason::Cancelled,
+            };
+            protocol::write_frame(&mut local, &close).await.unwrap();
+        }
+        let open = Frame::Open {
+            stream_id: fresh,
+            address,
+        };
+        protocol::write_frame(&mut local, &open).await.unwrap();
+
+        // Every slot was taken and then cancelled, so the driver has to reap
+        // aborted operations before it reads the fresh OPEN, and it must admit
+        // that OPEN long before any resolve timeout could have freed a slot.
+        let mut acknowledged = Vec::new();
+        loop {
+            let frame =
+                tokio::time::timeout(Duration::from_secs(5), protocol::read_frame(&mut local))
+                    .await
+                    .expect("the agent must answer the fresh OPEN")
+                    .unwrap();
+            match frame {
+                Frame::Close {
+                    stream_id,
+                    reason: CloseReason::Normal,
+                } => acknowledged.push(stream_id),
+                Frame::OpenOk { stream_id, .. } => {
+                    assert_eq!(stream_id, fresh);
+                    break;
+                }
+                frame => panic!("unexpected agent frame: {frame:?}"),
+            }
+        }
+        assert_eq!(acknowledged, cancelled);
+        drop(dns_workers);
+
+        // Reaping the aborted operations did not end the generation.
+        protocol::write_frame(&mut local, &Frame::Ping { nonce: 7 })
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), protocol::read_frame(&mut local))
+                .await
+                .unwrap()
+                .unwrap(),
+            Frame::Pong { nonce: 7 }
+        );
+        assert!(!agent.is_finished());
+        agent.abort();
     }
 
     #[tokio::test]
@@ -4074,7 +5043,7 @@ mod tests {
         let mut agent_streams = BTreeMap::new();
         let (agent_control, _agent_control_rx) = mpsc::channel(1);
         let (agent_ordered, mut agent_ordered_rx) = mpsc::channel(1);
-        let mut operations = JoinSet::new();
+        let mut operations = AgentOperations::new();
         let mut agent_ping = None;
         let mut highest_stream_id = 1;
         let limits = NegotiatedLimits {
@@ -4132,7 +5101,7 @@ mod tests {
         let mut streams = BTreeMap::new();
         let (control, _control_rx) = mpsc::channel(1);
         let (ordered, _ordered_rx) = mpsc::channel(1);
-        let mut operations = JoinSet::new();
+        let mut operations = AgentOperations::new();
         let mut ping = None;
         let mut highest_stream_id = 3;
         let error = handle_agent_frame(

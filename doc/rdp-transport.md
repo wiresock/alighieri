@@ -125,7 +125,8 @@ The remote agent gives one actor exclusive ownership of the WTS channel because
 `WTSVirtualChannelRead`/`Write` are not thread-safe. Raw WTS reads contain an
 eight-byte `CHANNEL_PDU_HEADER`; the actor validates its declared length and
 FIRST/LAST sequence, caps reassembly, ignores documented benign PDU metadata
-(including SHOW_PROTOCOL), and only then feeds bytes to the ALRD decoder.
+(including SHOW_PROTOCOL), and only then forwards bytes to the mux's ALRD frame
+reader.
 Compression and unknown flags remain errors. Consecutive outbound writes are
 batch-limited so reads and their flow-control updates continue to make progress.
 The WTS actor never waits for an inbound queue consumer: saturation cancels the
@@ -164,11 +165,14 @@ offset  size  field
 16      n     payload
 ```
 
-The decoder never allocates from `payload_len` until it has checked the magic,
-version, type, flags, session-versus-stream ID class, and
-`payload_len <= 65,536`. Its aggregate undecoded buffer is capped at two maximum
-frames. After bounded frame decoding, the mux validates the frame against its
-per-stream protocol state before processing it. Unknown type/version/flags, an
+Both mux endpoints read frames with `protocol::read_frame`. It never allocates
+from `payload_len` until it has checked the magic, version, type, flags,
+session-versus-stream ID class, and `payload_len <= 65,536`, and it then reads
+exactly that one bounded payload. The incremental `FrameDecoder` applies the
+same header checks and caps its aggregate undecoded buffer at two maximum
+frames, but only tests use it. After bounded frame decoding, the mux validates
+the frame against its per-stream protocol state before processing it.
+Unknown type/version/flags, an
 invalid stream ID, a truncated fixed field after a complete frame, or a length
 beyond the cap is a fatal generation error.
 
@@ -237,10 +241,11 @@ SOCKS client.
 
 CLOSE reasons are `0=normal`, `1=cancelled`, `2=protocol`, `3=I/O`, and
 `4=resource limit`. Crossed CLOSE frames are treated as the two peers'
-acknowledgements, and a late agent-side CLOSE for an already allocated ID is
-ignored to make timeout cancellation race-safe. DATA, OPEN, credit, or shutdown
-for an unknown/stale ID is a protocol error, and IDs cannot be reused within a
-generation.
+acknowledgements. To make timeout cancellation race-safe, the agent answers a
+late CLOSE for an already allocated ID whose stream it has retired with its own
+CLOSE(Normal), so the client can retire its tombstone. DATA, OPEN, credit, or
+shutdown for an unknown/stale ID is a protocol error, and IDs cannot be reused
+within a generation.
 
 ### Stream state
 
@@ -253,13 +258,30 @@ Allocated
 ```
 
 A domain stream must complete RESOLVE before OPEN, and OPEN must name one of the
-returned candidates. An IP-literal stream may move directly to OPEN. A failed
-candidate can return to Resolved so `dns.tryall` can attempt another candidate.
+returned candidates. An IP-literal stream may move directly to OPEN. A candidate
+that fails with an explicit OPEN_ERROR returns its stream to Resolved so
+`dns.tryall` can attempt the next candidate on the same stream. A candidate
+that instead times out locally has an unknown outcome: its stream is cancelled
+with CLOSE and cannot be reused, so `dns.tryall` opens each remaining candidate
+on a fresh stream as an IP-literal OPEN. Those candidates were returned by the
+same remote resolution and each one still passes the local DNS deny policy and
+SOCKS ACL first. Every attempt has its own connect timeout, as with direct
+egress.
 Duplicate RESOLVE/OPEN, OPEN_OK for the wrong state, DATA before OPEN, DATA after
 SHUTDOWN_WRITE, zero/overflowing WINDOW_UPDATE, and duplicate live IDs are
 rejected. Dropping an established logical stream normally sends CLOSE(Normal);
 timed-out or abandoned resolve/open work sends CLOSE(Cancelled), while relay I/O
 failures send CLOSE(I/O).
+
+The agent aborts a pending resolve or connect as soon as its CLOSE arrives and
+retires the stream immediately, so cancelled work stops counting against the
+agent's stream and worker limits without waiting for its own timeout. An
+unfinished connect attempt is dropped; one that had just completed is closed
+without OPEN_OK. An OS resolver call that has already started cannot be
+interrupted and keeps only its DNS worker slot until it returns. On the local
+side every stream, including a cancelled one awaiting the agent's CLOSE, holds
+its slot until its table entry is removed, so a caller waits for a slot instead
+of being refused while slots appear free.
 
 A full normal CLOSE stops the reverse upload but still drains accepted inbound
 bytes and the destination writer's shutdown (including buffered TLS output).
@@ -292,8 +314,12 @@ or tasks.
 
 At most 128 logical streams and 128 concurrent resolve/connect operations exist;
 each open stream has exactly two bounded workers and at most one relay task.
+Operations cancelled by CLOSE are aborted and no longer count; the agent stops
+reading frames while a full stream limit of aborted tasks still awaits cleanup,
+so they cannot accumulate either.
 The process-wide DNS worker limit also covers OS resolver calls that continue
-after their caller times out or their generation disconnects; capacity is not
+after their caller times out, their stream is cancelled, or their generation
+disconnects; capacity is not
 released until the blocking resolver actually returns. Resolution returns at
 most 16 deduplicated addresses. At maximum negotiated
 limits, logical inbound/outbound buffers account for 64 MiB of payload capacity,
@@ -310,7 +336,9 @@ entries at a 16 KiB pipe/duplex read. No queue grows with total stream history.
 Alighieri's configured `dns.timeout` and `connecttimeout` bound how long the
 local caller waits, while the agent independently caps each remote resolve and
 connect operation at 30 seconds. The effective setup deadline is therefore the
-shorter bound. `iotimeout` remains the established logical-relay idle policy,
+shorter bound: when the local caller gives up first, its CLOSE ends the remote
+operation at once rather than leaving it to the agent's cap.
+`iotimeout` remains the established logical-relay idle policy,
 while the agent's destination-side TCP relay supports an independent `--io-timeout`
 bound (disabled by default).
 
@@ -319,7 +347,9 @@ seconds. A timeout discards that generation so a silent or incompatible peer
 cannot occupy the transport indefinitely.
 
 Each side sends a PING every 15 seconds while no previous ping is outstanding.
-The matching PONG must arrive within 45 seconds; an unexpected nonce is a
+An outstanding ping is checked on that same 15-second tick and fails once it is
+at least 45 seconds old, so a missing PONG is detected 45 to 60 seconds after
+its PING; an unexpected nonce is a
 protocol error. A missed health deadline tears down the generation. Keepalive is
 transport health, not TCP stream idle policy. Individual frame writes and mux
 handler waits are bounded to 45 seconds so queue backpressure cannot suspend
@@ -446,6 +476,10 @@ Platform-neutral automated tests cover:
 - crossed clean close followed by a new stream and TCP half-close;
 - deterministic resolve failure, connect failure, simultaneous streams, abrupt
   transport loss, and a fresh reconnect generation with no stale state;
+- cancellation: aborted agent operations free their stream and worker slots at
+  once while DNS workers stay bounded, late results are discarded, client
+  tombstones keep their slot until acknowledged, and a candidate that timed out
+  locally is followed by the next one on a fresh stream;
 - in-memory duplex integration proving independent multiplexed progress.
 
 Windows-only tests cover DVC PDU reassembly, bounded WTS write batching and

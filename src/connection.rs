@@ -534,9 +534,13 @@ impl Connection {
                 continue;
             }
 
+            // Like direct egress, `dns.tryall` moves on after any failure,
+            // each attempt under its own connect timeout. A candidate that
+            // timed out locally leaves its resolved stream cancelled, so
+            // `open_candidate` dials the remaining ones on fresh streams.
             let opened = match resolution.as_mut() {
                 Some(resolved) => resolved
-                    .open(target, self.config.connect_timeout)
+                    .open_candidate(target, self.config.connect_timeout)
                     .await
                     .map_err(crate::rdp::mux::MuxError::into_io),
                 None => connector.open_ip(target, self.config.connect_timeout).await,
@@ -549,10 +553,7 @@ impl Connection {
                 Err(error) => {
                     warn!(peer = %self.peer, dest = %target, error = %error, "RDP remote connect failed");
                     last_error = Some(error);
-                    let can_retry = resolution
-                        .as_ref()
-                        .is_none_or(crate::rdp::mux::ResolvedTarget::can_retry);
-                    if !self.config.dns.try_all || !can_retry {
+                    if !self.config.dns.try_all {
                         break;
                     }
                 }
