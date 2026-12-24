@@ -284,6 +284,31 @@ impl Connection {
         request: Request,
         method: crate::config::AuthKind,
     ) -> Result<()> {
+        // Refuse before resolving when no rule could allow this request
+        // whatever its name resolves to. Otherwise a client that may not
+        // connect anywhere could still make the proxy (or, with RDP egress,
+        // the remote agent) look names up, and tell from the reply code which
+        // of them exist.
+        if let TargetAddr::Domain(host, port) = &request.dest {
+            if !self.config.rules.connect_to_host_reachable(
+                self.peer.ip().to_canonical(),
+                self.peer.port(),
+                method,
+                host,
+                *port,
+            ) {
+                self.metrics.socks_request_denied();
+                socks5::write_reply(
+                    &mut self.stream,
+                    Reply::ConnectionNotAllowed,
+                    socks5::unspecified_v4(),
+                )
+                .await?;
+                info!(peer = %self.peer, dest = %request.dest, "connect denied by socks rules before resolution");
+                return Err(Error::AccessDenied);
+            }
+        }
+
         if self.config.egress == Egress::Rdp {
             #[cfg(all(windows, feature = "rdp"))]
             return self.handle_connect_rdp(request, method).await;

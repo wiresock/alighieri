@@ -456,7 +456,7 @@ impl AddrSpec {
             && self.cidrs.iter().any(|c| c.prefix() == 0 && c.is_v6())
     }
 
-    fn port_matches(&self, port: u16) -> bool {
+    pub(crate) fn port_matches(&self, port: u16) -> bool {
         match self.ports {
             Some(range) => range.contains(port),
             None => true,

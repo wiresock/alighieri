@@ -592,6 +592,39 @@ async fn new_connections_are_closed_promptly_while_draining() {
 }
 
 #[tokio::test]
+async fn connect_no_rule_could_allow_is_denied_without_resolving() {
+    // This client has no rule that could allow any CONNECT. The name must not
+    // be resolved: a failed lookup would answer 0x04 (host unreachable) where
+    // a resolvable name answers 0x02, telling the client which names exist.
+    let cfg = Config::parse(
+        r#"
+internal: 127.0.0.1:0
+client pass { }
+socks pass { protocol: udp command: udpassociate }
+"#,
+    )
+    .unwrap();
+    let (_handle, proxy_addr) = start_proxy_with_config(cfg).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    handshake_noauth(&mut client).await;
+
+    let host = b"no-such-host.invalid";
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    req.extend_from_slice(host);
+    req.extend_from_slice(&80u16.to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(
+        reply[1], 0x02,
+        "expected 'not allowed by ruleset', got reply 0x{:02x}",
+        reply[1]
+    );
+}
+
+#[tokio::test]
 async fn udp_associate_handshake() {
     let (_handle, proxy_addr) = start_proxy().await;
 

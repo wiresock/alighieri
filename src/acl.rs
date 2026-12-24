@@ -222,6 +222,55 @@ impl RuleSet {
         false
     }
 
+    /// Whether a `Connect` to the hostname `host` on `port` from this client
+    /// could be authorised for *some* address the name might resolve to,
+    /// evaluated with the same first-match-wins ordering as normal request
+    /// authorisation but ignoring the not-yet-known resolved address.
+    ///
+    /// Used to refuse a request before resolving its name when no rule could
+    /// allow it whatever it resolves to. Resolving first would let a client
+    /// that is not allowed to connect anywhere still make the proxy look names
+    /// up, and learn from the reply code (denied versus unreachable) whether
+    /// each one exists — an oracle for internal DNS.
+    ///
+    /// Rules are walked in order; the first that could apply decides:
+    /// - a `pass` rule that names this host, or any network, means the request
+    ///   is reachable for at least some resolution;
+    /// - a `block` rule that names this host, or matches every destination,
+    ///   denies it categorically;
+    /// - a narrower `block`, or a `pass` for other hosts only, rules nothing in
+    ///   or out, so a later rule can still apply.
+    ///
+    /// Conservative like [`Self::udp_associate_reachable`]: it never rejects a
+    /// request the per-address check would have allowed.
+    pub(crate) fn connect_to_host_reachable(
+        &self,
+        client_ip: IpAddr,
+        client_port: u16,
+        method: AuthKind,
+        host: &str,
+        port: u16,
+    ) -> bool {
+        for rule in &self.rules {
+            let applies = rule.scope == Scope::Socks
+                && rule.from.matches(client_ip, client_port)
+                && rule.to.port_matches(port)
+                && (rule.commands.is_empty() || rule.commands.contains(&Command::Connect))
+                && (rule.protocols.is_empty() || rule.protocols.contains(&Protocol::Tcp))
+                && (rule.methods.is_empty() || rule.methods.contains(&method));
+            if !applies {
+                continue;
+            }
+            let names_host = rule.to.hosts.iter().any(|pattern| pattern.matches(host));
+            match rule.verdict {
+                Verdict::Pass if names_host || !rule.to.cidrs.is_empty() => return true,
+                Verdict::Block if names_host || rule.to.matches_all() => return false,
+                Verdict::Pass | Verdict::Block => continue,
+            }
+        }
+        false
+    }
+
     /// Evaluates request authorisation and includes the matching rule line.
     pub(crate) fn evaluate_socks_detail(&self, ctx: &SocksContext<'_>) -> RuleDecision {
         for rule in &self.rules {
@@ -419,6 +468,83 @@ mod tests {
             mk(Verdict::Block, "10.0.0.5/32", AddrSpec::any(), vec![]),
         ]);
         assert!(pass_first.udp_associate_reachable(client, 5000, AuthKind::None));
+    }
+
+    #[test]
+    fn connect_to_host_reachable_follows_first_match() {
+        use crate::net::HostPattern;
+        let client: IpAddr = "10.1.1.1".parse().unwrap();
+        let reach = |rules: Vec<Rule>, host: &str, port: u16| {
+            RuleSet::new(rules).connect_to_host_reachable(client, 5000, AuthKind::None, host, port)
+        };
+        let host_rule = |verdict, pattern: &str| Rule {
+            to: AddrSpec::host(HostPattern::Suffix(pattern.into()), None),
+            ..socks_rule(verdict, "0.0.0.0/0", vec![])
+        };
+        let all = |verdict| Rule {
+            to: AddrSpec::any(),
+            ..socks_rule(verdict, "0.0.0.0/0", vec![])
+        };
+
+        // No rule at all, or only rules for another command: nothing can pass.
+        assert!(!reach(vec![], "example.com", 443));
+        assert!(!reach(
+            vec![socks_rule(
+                Verdict::Pass,
+                "0.0.0.0/0",
+                vec![Command::UdpAssociate]
+            )],
+            "example.com",
+            443
+        ));
+        // A network pass rule could match whatever the name resolves to.
+        assert!(reach(
+            vec![socks_rule(
+                Verdict::Pass,
+                "10.0.0.0/8",
+                vec![Command::Connect]
+            )],
+            "example.com",
+            443
+        ));
+        // A pass rule for other hosts only says nothing about this one.
+        assert!(!reach(
+            vec![host_rule(Verdict::Pass, "example.org")],
+            "example.com",
+            443
+        ));
+        assert!(reach(
+            vec![host_rule(Verdict::Pass, "example.com")],
+            "api.example.com",
+            443
+        ));
+        // A block that names the host, or everything, is categorical...
+        assert!(!reach(
+            vec![host_rule(Verdict::Block, "example.com"), all(Verdict::Pass)],
+            "api.example.com",
+            443
+        ));
+        assert!(!reach(
+            vec![all(Verdict::Block), all(Verdict::Pass)],
+            "example.com",
+            443
+        ));
+        // ...while a narrower block leaves later rules in play.
+        assert!(reach(
+            vec![
+                socks_rule(Verdict::Block, "127.0.0.0/8", vec![]),
+                all(Verdict::Pass)
+            ],
+            "example.com",
+            443
+        ));
+        // A rule for another port does not apply.
+        let port_rule = Rule {
+            to: AddrSpec::new("0.0.0.0/0".parse().unwrap(), Some("443".parse().unwrap())),
+            ..socks_rule(Verdict::Pass, "0.0.0.0/0", vec![])
+        };
+        assert!(reach(vec![port_rule.clone()], "example.com", 443));
+        assert!(!reach(vec![port_rule], "example.com", 80));
     }
 
     #[test]
