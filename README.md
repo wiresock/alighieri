@@ -190,13 +190,26 @@ alighieri config wizard --output proxy.conf   # choose the output path
 alighieri config wizard --import proxy.conf   # load an existing file to edit
 ```
 
-The wizard starts a one-shot HTTP server, prints a URL containing a one-time
-token, and exits as soon as one configuration is saved. It is configuration
-*generation*, not remote administration:
+The wizard starts a one-shot HTTP server, prints a URL containing a secret
+per-run token, and exits as soon as one configuration is saved. The token is
+not single-use: it is accepted on every request until the wizard exits, so
+anyone who sees the URL while the wizard is running can use it. Treat the URL
+like a password, and stop the wizard (Ctrl+C) if you decide not to save. It is
+configuration *generation*, not remote administration:
 
 - it binds to loopback only (override the port with `--listen 127.0.0.1:PORT`,
   which is still validated to stay on a loopback address);
 - the URL carries a random per-run token, and requests without it are refused;
+- it only answers requests addressed to its own loopback URL
+  (`127.0.0.1:PORT` or `localhost:PORT`) and refuses form submissions that a
+  browser attributes to another site, so a web page cannot reach it through DNS
+  rebinding or a cross-site request;
+- it saves once: after a successful save every further request is refused and
+  the process exits;
+- it replaces an existing file (keeping `<name>.bak`) only when that file is
+  the path the wizard was started for or is recognisably an Alighieri
+  configuration; it refuses to overwrite anything else and asks for another
+  path;
 - it never exposes runtime control, credential browsing, or service management.
 
 Three built-in templates seed the form:
@@ -286,7 +299,9 @@ Keep SSH open and open the printed tokenized
 `http://127.0.0.1:8080/?token=...` URL in the local browser. The tunnel maps
 local port 8080 to the VPS loopback listener, so do **not** open TCP 8080 in the
 VPS firewall and do not bind the wizard publicly. If 8080 is occupied, choose
-another port in both commands. Do not post or share the tokenized URL.
+another port in both commands: the wizard only answers requests addressed to
+the port it listens on, so the local and remote ends of the tunnel must use the
+same port. Do not post or share the tokenized URL.
 
 After the wizard writes the service configuration, create the first user and
 make the resulting file service-readable before running the normal installer.
