@@ -497,6 +497,40 @@ socks pass { protocol: tcp command: connect }
 }
 
 #[tokio::test]
+async fn connect_to_unspecified_address_does_not_reach_loopback() {
+    // The OS treats a connect to 0.0.0.0 as one to the local host, and
+    // 0.0.0.0 matches neither `to: 127.0.0.0/8` nor the `loopback` deny
+    // category. It must be refused outright, or a client reaches
+    // loopback-only services on the proxy host past the loopback rules.
+    let echo = start_echo_server().await;
+    let cfg = Config::parse(
+        r#"
+internal: 127.0.0.1:0
+client pass { }
+socks block { to: 127.0.0.0/8 }
+socks pass { protocol: tcp command: connect }
+"#,
+    )
+    .unwrap();
+    let (_handle, proxy_addr) = start_proxy_with_config(cfg).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    handshake_noauth(&mut client).await;
+
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(
+        reply[1], 0x04,
+        "CONNECT to 0.0.0.0 must be refused as unreachable, got reply 0x{:02x}",
+        reply[1]
+    );
+}
+
+#[tokio::test]
 async fn udp_associate_handshake() {
     let (_handle, proxy_addr) = start_proxy().await;
 
@@ -580,7 +614,7 @@ socks pass {
     let probe = match TcpListener::bind("[::]:0").await {
         Ok(l) => l,
         Err(e) => {
-            if dual_stack_v4_mapped_required() {
+            if dual_stack_v4_mapped_required() && !host_lacks_ipv6(&e) {
                 panic!("cannot bind [::]:0 on a platform that must support dual-stack UDP ASSOCIATE: {e}");
             }
             eprintln!("skipping udp_associate_relays_for_mapped_client_on_dual_stack_listener: cannot bind [::]:0: {e}");
@@ -644,12 +678,28 @@ fn dual_stack_v4_mapped_required() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
+/// `true` when `error` says the host has no IPv6 at all (a kernel or container
+/// built without it). That is an environment limit, not a regression, so the
+/// IPv6 tests skip rather than fail — unlike any other bind error on a
+/// first-class Unix host, which still fails loudly.
+fn host_lacks_ipv6(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 #[tokio::test]
 async fn udp_associate_ipv6_client_round_trips() {
     let listener = match TcpListener::bind("[::1]:0").await {
         Ok(l) => l,
         Err(e) => {
-            if dual_stack_v4_mapped_required() {
+            if dual_stack_v4_mapped_required() && !host_lacks_ipv6(&e) {
                 panic!("cannot bind [::1]:0 on a first-class Unix CI host: {e}");
             }
             eprintln!("skipping udp_associate_ipv6_client_round_trips: {e}");
