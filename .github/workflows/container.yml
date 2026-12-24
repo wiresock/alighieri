@@ -15,7 +15,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: container-${{ github.ref }}
@@ -29,6 +28,12 @@ jobs:
   image:
     name: build and push image
     runs-on: ubuntu-latest
+    # Only this job talks to GHCR, so the registry write scope lives here and
+    # the workflow default stays read-only for any job added later. Job-level
+    # permissions replace the default, hence the repeated `contents: read`.
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

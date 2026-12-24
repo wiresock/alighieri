@@ -105,7 +105,22 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   configuration that denied every client; these are now rejected with an
   explanation. Userlist and log paths from an imported configuration are no
   longer moved next to a new output path.
-INSTALLER_FIXED
+- `scripts/alighieri.sh` could not recover an interrupted unit migration where
+  `/run` is mounted `noexec`; the recovery helper is now staged in a private
+  directory under a root-controlled location that permits execution.
+- `scripts/alighieri.sh install` and `upgrade` reported success without
+  checking the service. They now confirm it stays active after the restart
+  (about 3 seconds) and otherwise fail with a pointer to `systemctl status`
+  and `journalctl`.
+- `scripts/alighieri.sh` installed a `target/release/alighieri` older than the
+  sources it was run from; it now rebuilds in that case. `--no-restart` outside
+  `upgrade` and `--no-start` outside `install` are rejected instead of ignored.
+- `scripts/macos-daemon.sh` waits for launchd to finish unloading the job
+  after `bootout` before replacing files or starting it again, removing
+  intermittent "service already loaded" and "Input/output error" failures. It
+  also removes an install lock left behind by a killed run, and its self-test
+  can no longer write to `/Library/LaunchDaemons` (it refuses to run as root).
+
 ### Changed
 
 - **Configurations that were accepted but did not mean what they said now fail
@@ -128,7 +143,18 @@ INSTALLER_FIXED
   three descriptors), with a warning if the hard limit is still too low.
   Previously the default limit of 1024 was exhausted at about a third of the
   default `maxconnections`.
-INSTALLER_CHANGED
+- The generated systemd unit sets `LimitNOFILE=65536` and the macOS
+  LaunchDaemon sets `NumberOfFiles` to 65536. Existing Linux installs pick this
+  up by re-running `scripts/alighieri.sh install`; `upgrade` warns when the
+  installed unit still has a lower limit.
+- Release archives record uid/gid 0 instead of the build runner's identity.
+- CI: the crates.io publish job no longer compiles the package (verification
+  moved to a job that cannot request the publishing token), the container
+  workflow grants `packages: write` to the image job only, and the audit
+  workflow also audits `tools/rdp-bindings/Cargo.lock`.
+- `scripts/macos-daemon.sh` uses a fixed system `PATH` when run as root on
+  macOS, so tools are not resolved from user-writable directories kept by
+  `sudo`.
 
 ## [0.9.0] - 2026-12-16
 

@@ -996,7 +996,8 @@ installed version so the result is easy to verify. When status is invoked with
 reports output only when `--version` succeeds.
 
 **From a checkout:** run it directly — it uses an existing `target/release`
-service build if present, otherwise builds one, or takes a service binary
+service build if it is not older than the sources, otherwise builds one, or
+takes a service binary
 extracted from a [release](https://github.com/wiresock/alighieri/releases).
 Install and reconfigure operations, plus upgrades that migrate a legacy systemd
 unit, still build the version-matched `alighieri-installer-fs` companion from
