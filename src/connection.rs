@@ -557,7 +557,7 @@ impl Connection {
         }
 
         let closed = remote.closed();
-        let result = relay::relay_generic_until(
+        let end = relay::relay_generic_until_counted(
             &mut self.stream,
             &mut remote,
             self.config.io_timeout,
@@ -565,11 +565,13 @@ impl Connection {
             closed,
         )
         .await;
-        if result.is_err() {
+        if end.result.is_err() {
             remote.set_close_reason(crate::rdp::protocol::CloseReason::Io);
         }
-        let (up, down) = result?;
+        // Count the bytes even when the relay failed: they were forwarded.
+        let (up, down) = (end.up, end.down);
         self.metrics.tcp_relay_closed(up, down);
+        end.result?;
         debug!(peer = %self.peer, dest = %target, up, down, "RDP connect closed");
         Ok(())
     }
@@ -620,7 +622,7 @@ impl Connection {
         // interceptors merely to detect their presence. Control-plane flow hooks
         // remain supported here; data-plane interception is an explicit MVP gap.
         let closed = remote.closed();
-        let result = relay::relay_generic_until(
+        let end = relay::relay_generic_until_counted(
             &mut self.stream,
             &mut remote,
             self.config.io_timeout,
@@ -628,15 +630,17 @@ impl Connection {
             closed,
         )
         .await;
-        if result.is_err() {
+        if end.result.is_err() {
             remote.set_close_reason(crate::rdp::protocol::CloseReason::Io);
         }
-        let (up, down) = result.as_ref().ok().copied().unwrap_or((0, 0));
+        // Report and count the bytes even when the relay failed: they were
+        // forwarded.
+        let (up, down) = (end.up, end.down);
         self.plugins
             .on_flow_end(&ctx, &FlowStats::new(up, down))
             .await;
-        result?;
         self.metrics.tcp_relay_closed(up, down);
+        end.result?;
         Ok(())
     }
 
@@ -665,10 +669,12 @@ impl Connection {
                 .await;
         }
 
-        let (up, down) =
-            relay::relay_tcp(self.stream, remote, self.config.io_timeout, throttle).await?;
-        self.metrics.tcp_relay_closed(up, down);
-        debug!(peer = %self.peer, dest = %target, up, down, "connect closed");
+        let end = relay::relay_tcp(self.stream, remote, self.config.io_timeout, throttle).await;
+        // Count the bytes even when the relay failed (a reset after a transfer
+        // is common): they were forwarded.
+        self.metrics.tcp_relay_closed(end.up, end.down);
+        end.result?;
+        debug!(peer = %self.peer, dest = %target, up = end.up, down = end.down, "connect closed");
         Ok(())
     }
 
@@ -724,7 +730,10 @@ impl Connection {
 
         // Data plane. The first plugin to claim the flow owns the relay; otherwise
         // the opaque relay runs.
-        let result = match self.plugins.intercept(&ctx) {
+        // An interceptor reports its byte counts only on success; the opaque
+        // relay reports them on every path, so a relay that fails after moving
+        // data is still counted.
+        let (up, down, result) = match self.plugins.intercept(&ctx) {
             Some(interceptor) => {
                 let args = StreamArgs::from_engine(
                     self.stream,
@@ -733,23 +742,26 @@ impl Connection {
                     self.config.io_timeout,
                     throttle,
                 );
-                interceptor
-                    .run(args)
-                    .await
-                    .map(|s| (s.to_target, s.to_client))
+                match interceptor.run(args).await {
+                    Ok(stats) => (stats.to_target, stats.to_client, Ok(())),
+                    Err(error) => (0, 0, Err(error)),
+                }
             }
-            None => relay::relay_tcp(self.stream, remote, self.config.io_timeout, throttle).await,
+            None => {
+                let end =
+                    relay::relay_tcp(self.stream, remote, self.config.io_timeout, throttle).await;
+                (end.up, end.down, end.result)
+            }
         };
 
         // `on_flow_end` pairs with `on_flow`: fire it whenever `on_flow` ran, even if
         // the relay/interceptor errored (a MITM interceptor makes an error the common
         // case), so a plugin's per-flow state is always torn down.
-        let (up, down) = result.as_ref().ok().copied().unwrap_or((0, 0));
         self.plugins
             .on_flow_end(&ctx, &FlowStats::new(up, down))
             .await;
-        result?;
         self.metrics.tcp_relay_closed(up, down);
+        result?;
         debug!(peer = %self.peer, dest = %target, up, down, "connect closed");
         Ok(())
     }
