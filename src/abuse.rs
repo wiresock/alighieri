@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+use tokio::sync::Notify;
+
 use crate::config::{RateLimit, RateLimits};
 use crate::throttle::TokenBucket;
 
@@ -27,6 +29,14 @@ const PRUNE_EVERY_N_ADMISSIONS: u64 = 64;
 /// that is bounded by `maxconnections`, so the map stays bounded overall (near
 /// 10 MB at ~150 bytes per entry, plus the active set).
 const MAX_TRACKED_CLIENTS: usize = 65_536;
+
+/// Most credential checks one client may have in flight at once; further ones
+/// wait their turn. Password verification is deliberately expensive and runs in
+/// a small global pool, so without a per-client bound a single source flooding
+/// bogus logins fills that pool's queue and every other client's login waits
+/// behind it. Legitimate bursts are only queued, and verified credentials are
+/// cached, so the bound is invisible in normal use.
+const MAX_PENDING_AUTH_PER_CLIENT: u64 = 8;
 
 #[derive(Debug)]
 pub struct AbuseControls {
@@ -144,6 +154,70 @@ impl AbuseControls {
         })
     }
 
+    /// Reserves one credential check for `ip`, waiting for a free slot if the
+    /// client already has as many checks in flight as it may.
+    ///
+    /// Admission alone cannot enforce the auth-failure limit: a client that
+    /// opens many connections *before* failing on any of them is admitted on
+    /// all of them, and would then get one guess per connection however low
+    /// the limit is. So each check is reserved here first. A client may have at
+    /// most as many checks in flight as it has failures left in the window (and
+    /// never more than [`MAX_PENDING_AUTH_PER_CLIENT`]); further checks wait
+    /// their turn rather than fail, so a burst of connections with *correct*
+    /// credentials is only queued. The caller settles the reservation with
+    /// [`AuthAttempt::failed`] or [`AuthAttempt::succeeded`].
+    ///
+    /// The fixed cap applies even with no limit configured. It keeps one client
+    /// from filling the global password-verification queue, where a flood of
+    /// bogus logins would otherwise delay everyone else's.
+    ///
+    /// The caller bounds the wait (the handshake timeout).
+    pub async fn begin_auth_attempt(
+        self: &Arc<Self>,
+        ip: IpAddr,
+    ) -> Result<AuthAttempt, DenialReason> {
+        loop {
+            let settled = {
+                let config = self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let state = checkout_state(&self.admissions, &mut clients, ip, &config, now);
+                drop(clients);
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut allowed = MAX_PENDING_AUTH_PER_CLIENT;
+                if let Some(limit) = config.auth_failure_rate.as_ref() {
+                    reset_if_expired(&mut guard.auth_failures, limit, now);
+                    let remaining = limit.limit.saturating_sub(guard.auth_failures.count);
+                    if remaining == 0 {
+                        // Not taking a slot: hand any wake-up we consumed on to
+                        // the next waiter, which will reach this verdict too.
+                        guard.auth_settled.notify_one();
+                        return Err(DenialReason::AuthFailureRate);
+                    }
+                    allowed = allowed.min(remaining);
+                }
+                if guard.pending_auth < allowed {
+                    guard.pending_auth += 1;
+                    drop(guard);
+                    return Ok(AuthAttempt {
+                        controls: self.clone(),
+                        state,
+                        settled: false,
+                    });
+                }
+                guard.auth_settled.clone()
+            };
+            // Every settlement calls `notify_one`, which stores a permit when no
+            // waiter is registered yet, so a settlement that lands between the
+            // unlock above and this await is not lost.
+            settled.notified().await;
+        }
+    }
+
     pub fn record_auth_failure(&self, ip: IpAddr) {
         let config = self
             .config
@@ -164,6 +238,54 @@ impl AbuseControls {
     fn release(&self, state: &Mutex<ClientState>) {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         state.active_connections = state.active_connections.saturating_sub(1);
+    }
+}
+
+/// One reserved credential check; see [`AbuseControls::begin_auth_attempt`].
+///
+/// Dropping it unsettled (the connection failed or was cancelled before a
+/// verdict) releases the reservation without recording a failure.
+#[derive(Debug)]
+pub struct AuthAttempt {
+    controls: Arc<AbuseControls>,
+    state: Arc<Mutex<ClientState>>,
+    settled: bool,
+}
+
+impl AuthAttempt {
+    /// The credentials were rejected: release the reservation and record the
+    /// failure.
+    pub fn failed(mut self) {
+        self.settled = true;
+        let config = self
+            .controls
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending_auth = state.pending_auth.saturating_sub(1);
+        let _ = increment_window(
+            &mut state.auth_failures,
+            config.auth_failure_rate.as_ref(),
+            Instant::now(),
+        );
+        state.auth_settled.notify_one();
+    }
+
+    /// The credentials were accepted: release the reservation.
+    pub fn succeeded(self) {
+        // `Drop` releases it.
+    }
+}
+
+impl Drop for AuthAttempt {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending_auth = state.pending_auth.saturating_sub(1);
+            state.auth_settled.notify_one();
+        }
     }
 }
 
@@ -189,6 +311,11 @@ struct ClientState {
     /// Shared per-client bandwidth bucket; `None` until `byterate` applies.
     bandwidth: Option<Arc<Mutex<TokenBucket>>>,
     active_connections: usize,
+    /// Credential checks reserved but not yet settled; see
+    /// [`AbuseControls::begin_auth_attempt`].
+    pending_auth: u64,
+    /// Signalled each time a reserved check settles, to wake one waiter.
+    auth_settled: Arc<Notify>,
 }
 
 impl ClientState {
@@ -198,6 +325,8 @@ impl ClientState {
             auth_failures: Window::new(now),
             bandwidth: None,
             active_connections: 0,
+            pending_auth: 0,
+            auth_settled: Arc::new(Notify::new()),
         }
     }
 }
@@ -346,6 +475,7 @@ impl ClientState {
         // the bucket has refilled, the client has earned that burst and pruning
         // (which only resets it to full anyway) is safe.
         self.active_connections == 0
+            && self.pending_auth == 0
             && window_is_prunable(&self.connections, config.connection_rate.as_ref(), now)
             && window_is_prunable(&self.auth_failures, config.auth_failure_rate.as_ref(), now)
             && self.bandwidth.as_ref().is_none_or(|b| {
@@ -402,6 +532,135 @@ mod tests {
         );
         drop(permit);
         assert!(controls.admit(ip()).is_ok());
+    }
+
+    fn auth_limit(limit: u64) -> Arc<AbuseControls> {
+        AbuseControls::new(RateLimits {
+            auth_failure_rate: Some(RateLimit {
+                limit,
+                window: Duration::from_secs(300),
+            }),
+            ..RateLimits::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn parallel_connections_cannot_overshoot_the_auth_failure_limit() {
+        // Many connections admitted up front must not each get a guess: with a
+        // limit of 3, only 3 wrong guesses are ever evaluated.
+        let controls = auth_limit(3);
+        let permits: Vec<_> = (0..40).map(|_| controls.admit(ip()).unwrap()).collect();
+
+        let mut evaluated = 0;
+        let mut rejected = 0;
+        for _ in &permits {
+            match controls.begin_auth_attempt(ip()).await {
+                Ok(attempt) => {
+                    evaluated += 1;
+                    attempt.failed();
+                }
+                Err(reason) => {
+                    assert_eq!(reason, DenialReason::AuthFailureRate);
+                    rejected += 1;
+                }
+            }
+        }
+        assert_eq!((evaluated, rejected), (3, 37));
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_wait_instead_of_overshooting_or_failing() {
+        // With 2 failures left, a third concurrent check waits. Correct
+        // credentials on the first two free the slots and let it through.
+        let controls = auth_limit(2);
+        let _permit = controls.admit(ip()).unwrap();
+        let first = controls.begin_auth_attempt(ip()).await.unwrap();
+        let second = controls.begin_auth_attempt(ip()).await.unwrap();
+
+        let waiting = tokio::spawn({
+            let controls = controls.clone();
+            async move { controls.begin_auth_attempt(ip()).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "third check must wait for a slot");
+
+        first.succeeded();
+        let third = waiting
+            .await
+            .unwrap()
+            .expect("a freed slot admits the waiter");
+        second.succeeded();
+        third.succeeded();
+    }
+
+    #[tokio::test]
+    async fn waiting_checks_are_rejected_once_the_limit_is_reached() {
+        // Two checks in flight, two more waiting. Both in-flight ones fail, so
+        // the limit is reached and every waiter is turned away unevaluated.
+        let controls = auth_limit(2);
+        let _permit = controls.admit(ip()).unwrap();
+        let first = controls.begin_auth_attempt(ip()).await.unwrap();
+        let second = controls.begin_auth_attempt(ip()).await.unwrap();
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let controls = controls.clone();
+                tokio::spawn(async move { controls.begin_auth_attempt(ip()).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+
+        first.failed();
+        second.failed();
+        for waiter in waiters {
+            let outcome = tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("a waiter must not be left hanging")
+                .unwrap();
+            assert_eq!(outcome.unwrap_err(), DenialReason::AuthFailureRate);
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_check_releases_its_slot_without_counting_as_a_failure() {
+        let controls = auth_limit(1);
+        let _permit = controls.admit(ip()).unwrap();
+        let abandoned = controls.begin_auth_attempt(ip()).await.unwrap();
+        drop(abandoned); // connection dropped before a verdict
+        let next = controls.begin_auth_attempt(ip()).await.unwrap();
+        next.succeeded();
+    }
+
+    #[tokio::test]
+    async fn in_flight_checks_are_capped_per_client_without_a_configured_limit() {
+        // No `authfailurerate`: the fixed per-client cap still applies, so one
+        // source cannot occupy the whole verification queue, while another
+        // client is unaffected.
+        let controls = AbuseControls::new(RateLimits::default());
+        let _permit = controls.admit(ip()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_PENDING_AUTH_PER_CLIENT {
+            held.push(controls.begin_auth_attempt(ip()).await.unwrap());
+        }
+        let waiting = tokio::spawn({
+            let controls = controls.clone();
+            async move { controls.begin_auth_attempt(ip()).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !waiting.is_finished(),
+            "the cap must make the extra check wait"
+        );
+
+        let other: IpAddr = "127.0.0.2".parse().unwrap();
+        let _other_permit = controls.admit(other).unwrap();
+        controls
+            .begin_auth_attempt(other)
+            .await
+            .unwrap()
+            .succeeded();
+
+        held.pop().unwrap().failed();
+        waiting.await.unwrap().unwrap().succeeded();
     }
 
     #[test]

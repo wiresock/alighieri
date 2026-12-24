@@ -29,6 +29,7 @@ use crate::net::PortRange;
 use crate::relay;
 use crate::socks5::{self, Command, Method, Reply, Request, TargetAddr};
 use crate::throttle::{Throttle, TokenBucket};
+use crate::util::LogSafe;
 
 /// A single client connection together with the shared server state it needs.
 pub struct Connection {
@@ -155,6 +156,31 @@ impl Connection {
                 socks5::read_userpass(&mut self.stream),
             )
             .await?;
+            // Reserve this check against the auth-failure limit before spending
+            // any work on it. The limit is also checked at admission, but that
+            // alone lets a client that opened many connections up front have one
+            // guess evaluated on each of them. A client with too many checks
+            // already in flight waits here for one to settle.
+            let attempt = match tokio::time::timeout(
+                self.config.handshake_timeout,
+                self.abuse.begin_auth_attempt(self.peer.ip()),
+            )
+            .await
+            {
+                Ok(Ok(attempt)) => attempt,
+                Ok(Err(reason)) => {
+                    socks5::write_userpass_status(&mut self.stream, false).await?;
+                    self.metrics.rate_limited();
+                    warn!(peer = %self.peer, reason = reason.as_str(), "authentication attempt rejected by rate limit");
+                    return Err(Error::AuthFailed);
+                }
+                Err(_) => {
+                    // Never evaluated, so not an authentication failure.
+                    socks5::write_userpass_status(&mut self.stream, false).await?;
+                    debug!(peer = %self.peer, "timed out waiting behind this client's other authentication attempts");
+                    return Err(Error::Timeout);
+                }
+            };
             // Verify against the external command hook when configured, otherwise
             // the userlist; both cache successful verifications. Each owns the
             // single deadline for its path: CommandAuth bounds its whole operation
@@ -187,21 +213,22 @@ impl Connection {
             };
             match outcome {
                 AuthOutcome::Allowed => {
+                    attempt.succeeded();
                     socks5::write_userpass_status(&mut self.stream, true).await?;
-                    debug!(peer = %self.peer, user = %creds.username, "authenticated");
+                    debug!(peer = %self.peer, user = %LogSafe(&creds.username), "authenticated");
                 }
                 AuthOutcome::Denied => {
+                    attempt.failed();
                     socks5::write_userpass_status(&mut self.stream, false).await?;
                     self.metrics.auth_failed();
-                    self.record_auth_failure();
-                    warn!(peer = %self.peer, user = %creds.username, "authentication failed");
+                    warn!(peer = %self.peer, user = %LogSafe(&creds.username), "authentication failed");
                     return Err(Error::AuthFailed);
                 }
                 AuthOutcome::TimedOut => {
+                    attempt.failed();
                     socks5::write_userpass_status(&mut self.stream, false).await?;
                     self.metrics.auth_failed();
-                    self.record_auth_failure();
-                    warn!(peer = %self.peer, user = %creds.username, "authentication timed out");
+                    warn!(peer = %self.peer, user = %LogSafe(&creds.username), "authentication timed out");
                     return Err(Error::Timeout);
                 }
             }

@@ -2136,7 +2136,7 @@ mod tests {
         // finish instead of ending the relay mid-chunk.
         let idle = Duration::from_secs(2);
         let step = Duration::from_millis(500);
-        let data = vec![7u8; 40]; // 40 bytes * 0.5 s = 20 s, ten idle limits
+        let data = [7u8; 40]; // 40 bytes * 0.5 s = 20 s, ten idle limits
         let mut reader = &data[..];
         let mut writer = TrickleWriter {
             nap: Box::pin(tokio::time::sleep(step)),

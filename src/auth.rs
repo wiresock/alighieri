@@ -95,6 +95,10 @@ impl UserDb {
 
     /// Parses credentials from the userlist text format.
     pub fn parse(text: &str) -> Result<UserDb> {
+        // Editors on Windows often save UTF-8 with a byte-order mark. Left in
+        // place it glues itself to the first line, turning a `# alighieri …`
+        // Argon2 directive or a comment into a bogus plaintext entry.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut users = HashMap::new();
         for (i, line) in text.lines().enumerate() {
             let lineno = i + 1;
@@ -105,7 +109,7 @@ impl UserDb {
                 if users.contains_key(&user) {
                     tracing::warn!(
                         line = lineno,
-                        user = %user,
+                        user = %crate::util::LogSafe(&user),
                         "duplicate userlist username; the later entry overrides the earlier one"
                     );
                 }
@@ -129,7 +133,7 @@ impl UserDb {
             if users.contains_key(user) {
                 tracing::warn!(
                     line = lineno,
-                    user = %user,
+                    user = %crate::util::LogSafe(user),
                     "duplicate userlist username; the later entry overrides the earlier one"
                 );
             }
@@ -561,6 +565,14 @@ fn verify_stored(stored: Option<&StoredCredential>, password: &str) -> bool {
     }
 }
 
+/// Upper bounds on the Argon2 cost parameters accepted from a userlist. They
+/// sit far above the defaults Alighieri writes (19 MiB, 2 passes, 1 lane) and
+/// above current hardening guidance, while keeping one verification to a
+/// bounded amount of memory and CPU time.
+const MAX_ARGON2_MEMORY_KIB: u32 = 1024 * 1024;
+const MAX_ARGON2_ITERATIONS: u32 = 64;
+const MAX_ARGON2_PARALLELISM: u32 = 16;
+
 impl StoredCredential {
     fn parse_argon2(phc: &str) -> std::result::Result<Self, String> {
         let parsed = PasswordHash::new(phc).map_err(|e| e.to_string())?;
@@ -569,6 +581,30 @@ impl StoredCredential {
         }
         if parsed.hash.is_none() {
             return Err("missing hash output".into());
+        }
+        // The cost parameters come from the file and are honoured on every
+        // login for that user. Unbounded, one entry (say `t=4000000`) lets a
+        // few login attempts pin every verification slot for hours and take
+        // authentication down for everyone, so refuse costs no deployment
+        // needs.
+        let params = argon2::Params::try_from(&parsed).map_err(|e| e.to_string())?;
+        if params.m_cost() > MAX_ARGON2_MEMORY_KIB {
+            return Err(format!(
+                "memory cost m={} KiB exceeds the supported maximum of {MAX_ARGON2_MEMORY_KIB} KiB",
+                params.m_cost()
+            ));
+        }
+        if params.t_cost() > MAX_ARGON2_ITERATIONS {
+            return Err(format!(
+                "time cost t={} exceeds the supported maximum of {MAX_ARGON2_ITERATIONS}",
+                params.t_cost()
+            ));
+        }
+        if params.p_cost() > MAX_ARGON2_PARALLELISM {
+            return Err(format!(
+                "parallelism p={} exceeds the supported maximum of {MAX_ARGON2_PARALLELISM}",
+                params.p_cost()
+            ));
         }
         Ok(StoredCredential::Argon2(phc.to_string()))
     }
@@ -730,6 +766,44 @@ mod tests {
         let db = UserDb::parse(&line).unwrap();
         assert!(db.verify("alice", "s3cr3t"));
         assert!(!db.verify("alice", "wrong"));
+    }
+
+    #[test]
+    fn userlist_with_byte_order_mark_parses_like_one_without() {
+        // A BOM must not glue itself to the first line: the Argon2 directive
+        // has to stay a directive, and a leading comment a comment.
+        let line = UserDb::hash_user_line("alice", "s3cr3t").unwrap();
+        let db = UserDb::parse(&format!("\u{feff}{line}\nbob:hunter2\n")).unwrap();
+        assert_eq!(db.len(), 2);
+        assert!(db.verify("alice", "s3cr3t"));
+        assert!(db.verify("bob", "hunter2"));
+
+        let db = UserDb::parse("\u{feff}# a comment\nbob:hunter2\n").unwrap();
+        assert_eq!(db.len(), 1);
+    }
+
+    #[test]
+    fn argon2_cost_parameters_are_bounded() {
+        let salt_and_hash = "c29tZXJhbmRvbXNhbHQ$C7It2r7AayL9ud0k5lZByEYkYBm2MDc36XwDo7OZH34";
+        for (params, needle) in [
+            ("m=19456,t=4000000,p=1", "time cost"),
+            ("m=4194304,t=2,p=1", "memory cost"),
+            ("m=19456,t=2,p=200", "parallelism"),
+        ] {
+            let err = UserDb::parse(&format!(
+                "# alighieri:user:argon2:616c696365:$argon2id$v=19${params}${salt_and_hash}"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "{params}: unexpected error {err}"
+            );
+        }
+        // The largest accepted costs still load.
+        UserDb::parse(&format!(
+            "# alighieri:user:argon2:616c696365:$argon2id$v=19$m=1048576,t=64,p=16${salt_and_hash}"
+        ))
+        .unwrap();
     }
 
     #[test]
