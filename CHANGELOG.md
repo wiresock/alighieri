@@ -24,8 +24,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   now reserves its place against the limit before it runs. Each client address
   is also limited to 3 userlist password checks in progress at once, one fewer
   than there are workers, or 16 `auth.command` runs out of 64 (further ones
-  wait), so one client can no longer occupy every worker and lock out everyone
-  else's logins.
+  wait, except logins answered from the credential cache), so one client can no
+  longer occupy every worker and lock out everyone else's logins.
 - **Log forging through usernames.** A username containing a newline or
   `key=value` text was written to the log unescaped and could fake log records
   or fields. Such values are now quoted and escaped.

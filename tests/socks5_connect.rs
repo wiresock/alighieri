@@ -2079,6 +2079,64 @@ socks pass {{ from: 0.0.0.0/0 to: 0.0.0.0/0 protocol: tcp command: connect }}
     assert!(!handshake_username(&mut bad, "alice", "wrong").await);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_login_does_not_wait_behind_slow_checks_from_the_same_address() {
+    // Users behind one address (NAT, a port forwarder) share its limit on
+    // concurrent verifications. One user's slow checks may use that up, but a
+    // login that is answered from the credential cache needs no verification.
+    let dir = tempfile::Builder::new()
+        .prefix("alighieri-auth")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let script = dir.path().join("verify.sh");
+    std::fs::write(
+        &script,
+        "read u\nread p\n[ \"$u\" = slow ] && exec sleep 5\n[ \"$u\" = alice ] && [ \"$p\" = secret ]\n",
+    )
+    .unwrap();
+    let cfg = Config::parse(&format!(
+        r#"
+internal: 127.0.0.1:0
+external: 127.0.0.1
+socksmethod: username
+auth.command: /bin/sh {}
+client pass {{ from: 0.0.0.0/0 to: 0.0.0.0/0 }}
+socks pass {{ from: 0.0.0.0/0 to: 0.0.0.0/0 protocol: tcp command: connect }}
+"#,
+        script.display()
+    ))
+    .unwrap();
+    let (_proxy, addr) = start_proxy_with_config(cfg).await;
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    assert!(handshake_username(&mut first, "alice", "secret").await);
+
+    // More slow checks than one address may run at once.
+    let slow: Vec<_> = (0..24)
+        .map(|_| {
+            tokio::spawn(async move {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                handshake_username(&mut stream, "slow", "x").await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut again = TcpStream::connect(addr).await.unwrap();
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(2),
+        handshake_username(&mut again, "alice", "secret"),
+    )
+    .await
+    .expect("a cached login must not wait behind the slow checks");
+    assert!(accepted);
+
+    for task in slow {
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn graceful_shutdown_drains_inflight_connection() {
     let echo = start_echo_server().await;

@@ -42,14 +42,14 @@ const MAX_CONCURRENT_PASSWORD_VERIFICATIONS: usize = 4;
 /// CPU-bound `MAX_CONCURRENT_PASSWORD_VERIFICATIONS`; excess handshakes wait for
 /// a slot and are denied if they cannot obtain one within the handshake timeout.
 const MAX_CONCURRENT_AUTH_COMMANDS: usize = 64;
-/// Most credential checks one client may have in flight at once (further ones
-/// wait their turn). Each is below the size of the pool it draws on, so one
-/// client flooding bogus logins always leaves workers free for the others.
-/// Legitimate bursts are only queued, and verified credentials are cached.
-pub(crate) const MAX_PASSWORD_VERIFICATIONS_PER_CLIENT: u64 =
-    MAX_CONCURRENT_PASSWORD_VERIFICATIONS as u64 - 1;
+/// Most credential workers one client may occupy at once (further checks wait
+/// their turn). Each is below the size of the pool it draws on, so one client
+/// flooding bogus logins always leaves workers free for the others. A check
+/// answered from the credential cache needs no worker and does not wait.
+pub(crate) const MAX_PASSWORD_VERIFICATIONS_PER_CLIENT: usize =
+    MAX_CONCURRENT_PASSWORD_VERIFICATIONS - 1;
 /// As [`MAX_PASSWORD_VERIFICATIONS_PER_CLIENT`], for `auth.command`.
-pub(crate) const MAX_AUTH_COMMANDS_PER_CLIENT: u64 = MAX_CONCURRENT_AUTH_COMMANDS as u64 / 4;
+pub(crate) const MAX_AUTH_COMMANDS_PER_CLIENT: usize = MAX_CONCURRENT_AUTH_COMMANDS / 4;
 /// Upper bound on how long the detached reaper waits for a killed verifier child
 /// to terminate before giving up. A SIGKILLed process dies almost immediately;
 /// this only guards against one briefly stuck uninterruptibly, after which the
@@ -226,6 +226,28 @@ impl UserDb {
         password: &str,
         cache_ttl: Option<Duration>,
     ) -> bool {
+        self.verify_async_holding(username, password, cache_ttl, ())
+            .await
+    }
+
+    /// Whether these credentials were verified recently enough to be accepted
+    /// without occupying a worker. The answer is a verdict on the password, so
+    /// it counts as a check for rate limiting.
+    pub fn is_cached(&self, username: &str, password: &str, cache_ttl: Option<Duration>) -> bool {
+        cache_ttl.is_some() && self.verified.contains(username, password)
+    }
+
+    /// [`Self::verify_async`], keeping `hold` alive for as long as the check
+    /// occupies a password worker. That can be longer than this future lives: a
+    /// hash cannot be interrupted, so it runs on after a timeout drops the
+    /// future.
+    pub async fn verify_async_holding<H: Send + 'static>(
+        &self,
+        username: &str,
+        password: &str,
+        cache_ttl: Option<Duration>,
+        hold: H,
+    ) -> bool {
         let cached = cache_ttl.and_then(|ttl| {
             let tag = self.verified.tag(username, password)?;
             Some((tag, ttl))
@@ -242,6 +264,8 @@ impl UserDb {
             return false;
         };
         let ok = tokio::task::spawn_blocking(move || {
+            // Dropped in reverse order: the worker first, then what counts it.
+            let _hold = hold;
             let _permit = permit;
             verify_stored(stored.as_ref(), &password)
         })
@@ -299,6 +323,11 @@ impl CommandAuth {
             verified: VerifiedCache::new(),
             limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTH_COMMANDS)),
         })
+    }
+
+    /// As [`UserDb::is_cached`], for the command's verified credentials.
+    pub fn is_cached(&self, username: &str, password: &str, cache_ttl: Option<Duration>) -> bool {
+        cache_ttl.is_some() && self.verified.contains(username, password)
     }
 
     /// Verifies `username`/`password` by running the command. The command
@@ -514,6 +543,11 @@ impl VerifiedCache {
             .hash_password_into(&material, &self.salt, &mut tag)
             .ok()?;
         Some(tag)
+    }
+
+    fn contains(&self, username: &str, password: &str) -> bool {
+        self.tag(username, password)
+            .is_some_and(|tag| self.check(username, &tag, Instant::now()))
     }
 
     fn check(&self, username: &str, tag: &[u8; CACHE_TAG_LEN], now: Instant) -> bool {
@@ -1032,6 +1066,12 @@ mod tests {
         // A wrong password misses the cache and still fails the full check.
         assert!(!db.verify_async("alice", "wrong", ttl).await);
         assert!(db.verify_async("alice", "s3cr3t", ttl).await);
+        // The probe used to skip the wait for a worker agrees, and says nothing
+        // when caching is off.
+        assert!(db.is_cached("alice", "s3cr3t", ttl));
+        assert!(!db.is_cached("alice", "wrong", ttl));
+        assert!(!db.is_cached("bob", "s3cr3t", ttl));
+        assert!(!db.is_cached("alice", "s3cr3t", None));
     }
 
     #[tokio::test]

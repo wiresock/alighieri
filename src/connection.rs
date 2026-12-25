@@ -161,14 +161,10 @@ impl Connection {
             // alone lets a client that opened many connections up front have one
             // guess evaluated on each of them. A client with too many checks
             // already in flight waits here for one to settle.
-            let max_in_flight = if self.command_auth.is_some() {
-                crate::auth::MAX_AUTH_COMMANDS_PER_CLIENT
-            } else {
-                crate::auth::MAX_PASSWORD_VERIFICATIONS_PER_CLIENT
-            };
-            let attempt = match tokio::time::timeout(
-                self.config.handshake_timeout,
-                self.abuse.begin_auth_attempt(self.peer.ip(), max_in_flight),
+            let wait_deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
+            let attempt = match tokio::time::timeout_at(
+                wait_deadline,
+                self.abuse.begin_auth_attempt(self.peer.ip()),
             )
             .await
             {
@@ -186,6 +182,21 @@ impl Connection {
                     return Err(Error::Timeout);
                 }
             };
+            // Recently verified credentials need no worker, so they do not wait
+            // behind this client's other checks: users sharing one address must
+            // not be held up by each other's slow or bogus logins.
+            let cache_ttl = self.config.auth_cache_ttl;
+            let (cached, max_workers) = match &self.command_auth {
+                Some(cmd) => (
+                    cmd.is_cached(&creds.username, &creds.password, cache_ttl),
+                    crate::auth::MAX_AUTH_COMMANDS_PER_CLIENT,
+                ),
+                None => (
+                    self.users
+                        .is_cached(&creds.username, &creds.password, cache_ttl),
+                    crate::auth::MAX_PASSWORD_VERIFICATIONS_PER_CLIENT,
+                ),
+            };
             // Verify against the external command hook when configured, otherwise
             // the userlist; both cache successful verifications. Each owns the
             // single deadline for its path: CommandAuth bounds its whole operation
@@ -193,28 +204,42 @@ impl Connection {
             // the handshake timeout, killing and reaping any overrun child out of
             // band, while the userlist path has no internal deadline and is
             // bounded here.
-            let outcome = match &self.command_auth {
-                Some(cmd) => {
-                    cmd.verify_async(
-                        &creds.username,
-                        &creds.password,
-                        self.config.auth_cache_ttl,
-                        self.config.handshake_timeout,
-                    )
-                    .await
-                }
-                None => {
-                    let verify = self.users.verify_async(
-                        &creds.username,
-                        &creds.password,
-                        self.config.auth_cache_ttl,
-                    );
-                    match tokio::time::timeout(self.config.handshake_timeout, verify).await {
-                        Ok(true) => AuthOutcome::Allowed,
-                        Ok(false) => AuthOutcome::Denied,
-                        Err(_) => AuthOutcome::TimedOut,
+            let outcome = if cached {
+                AuthOutcome::Allowed
+            } else if let Ok(worker) =
+                tokio::time::timeout_at(wait_deadline, attempt.worker_permit(max_workers)).await
+            {
+                match &self.command_auth {
+                    Some(cmd) => {
+                        let _worker = worker;
+                        cmd.verify_async(
+                            &creds.username,
+                            &creds.password,
+                            cache_ttl,
+                            self.config.handshake_timeout,
+                        )
+                        .await
+                    }
+                    None => {
+                        let verify = self.users.verify_async_holding(
+                            &creds.username,
+                            &creds.password,
+                            cache_ttl,
+                            worker,
+                        );
+                        match tokio::time::timeout(self.config.handshake_timeout, verify).await {
+                            Ok(true) => AuthOutcome::Allowed,
+                            Ok(false) => AuthOutcome::Denied,
+                            Err(_) => AuthOutcome::TimedOut,
+                        }
                     }
                 }
+            } else {
+                // No worker came free in time. The cache was consulted, which
+                // was a guess at the password, so this counts as a failure like
+                // any other timeout; leaving it out would make such guesses
+                // free of the auth-failure limit.
+                AuthOutcome::TimedOut
             };
             match outcome {
                 AuthOutcome::Allowed => {

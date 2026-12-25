@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{RateLimit, RateLimits};
 use crate::throttle::TokenBucket;
@@ -146,29 +146,25 @@ impl AbuseControls {
         })
     }
 
-    /// Reserves one credential check for `ip`, waiting for a free slot if the
-    /// client already has as many checks in flight as it may.
+    /// Reserves one credential check for `ip` against the auth-failure limit.
     ///
-    /// Admission alone cannot enforce the auth-failure limit: a client that
-    /// opens many connections *before* failing on any of them is admitted on
-    /// all of them, and would then get one guess per connection however low
-    /// the limit is. So each check is reserved here first. A client may have at
-    /// most as many checks in flight as it has failures left in the window (and
-    /// never more than `max_in_flight`); further checks wait their turn rather
-    /// than fail, so a burst of connections with *correct*
-    /// credentials is only queued. The caller settles the reservation with
-    /// [`AuthAttempt::failed`] or [`AuthAttempt::succeeded`].
+    /// Admission alone cannot enforce that limit: a client that opens many
+    /// connections *before* failing on any of them is admitted on all of them,
+    /// and would then get one guess per connection however low the limit is. So
+    /// each check is reserved here first. A client may have at most as many
+    /// checks in flight as it has failures left in the window; further checks
+    /// wait their turn rather than fail, so a burst of connections with
+    /// *correct* credentials is only queued. The caller settles the reservation
+    /// with [`AuthAttempt::failed`] or [`AuthAttempt::succeeded`].
     ///
-    /// `max_in_flight` applies even with no limit configured. The caller sets it
-    /// below the number of workers the credential backend has (see
-    /// `crate::auth`), so that a flood of bogus logins from one client always
-    /// leaves workers free for everyone else's.
+    /// Without a configured limit this never waits. The bound on expensive work
+    /// is separate, see [`AuthAttempt::worker_permit`]: a check answered from
+    /// the credential cache needs a reservation but no worker.
     ///
     /// The caller bounds the wait (the handshake timeout).
     pub async fn begin_auth_attempt(
         self: &Arc<Self>,
         ip: IpAddr,
-        max_in_flight: u64,
     ) -> Result<AuthAttempt, DenialReason> {
         loop {
             let settled = {
@@ -182,7 +178,7 @@ impl AbuseControls {
                 let state = checkout_state(&self.admissions, &mut clients, ip, &config, now);
                 drop(clients);
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                let mut allowed = max_in_flight;
+                let mut allowed = u64::MAX;
                 if let Some(limit) = config.auth_failure_rate.as_ref() {
                     reset_if_expired(&mut guard.auth_failures, limit, now);
                     let remaining = limit.limit.saturating_sub(guard.auth_failures.count);
@@ -192,7 +188,7 @@ impl AbuseControls {
                         guard.auth_settled.notify_one();
                         return Err(DenialReason::AuthFailureRate);
                     }
-                    allowed = allowed.min(remaining);
+                    allowed = remaining;
                 }
                 if guard.pending_auth < allowed {
                     guard.pending_auth += 1;
@@ -247,6 +243,34 @@ pub struct AuthAttempt {
 }
 
 impl AuthAttempt {
+    /// Waits, first come first served, until this client occupies fewer than
+    /// `max` credential workers, and takes one. The caller sets `max` below the
+    /// number of workers the credential backend has (see `crate::auth`), so that
+    /// a flood of bogus logins from one client always leaves workers free for
+    /// everyone else's.
+    ///
+    /// The permit belongs to the work, not to this attempt: a password hash
+    /// cannot be interrupted, so after a timeout it keeps its worker and must
+    /// keep the permit as well. Otherwise the client could occupy one worker
+    /// after another with checks that all time out.
+    ///
+    /// The caller bounds the wait (the handshake timeout).
+    pub async fn worker_permit(&self, max: usize) -> OwnedSemaphorePermit {
+        let workers = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // `max` changes only when a reload switches the credential backend,
+            // which has workers of its own: count those afresh.
+            if state.auth_workers.max != max {
+                state.auth_workers = AuthWorkers::new(max);
+            }
+            state.auth_workers.permits.clone()
+        };
+        workers
+            .acquire_owned()
+            .await
+            .expect("the per-client auth worker semaphore is never closed")
+    }
+
     /// The credentials were rejected: release the reservation and record the
     /// failure.
     pub fn failed(mut self) {
@@ -283,6 +307,26 @@ impl Drop for AuthAttempt {
     }
 }
 
+/// The credential workers one client occupies.
+#[derive(Debug)]
+struct AuthWorkers {
+    max: usize,
+    permits: Arc<Semaphore>,
+}
+
+impl AuthWorkers {
+    fn new(max: usize) -> Self {
+        AuthWorkers {
+            max,
+            permits: Arc::new(Semaphore::new(max)),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.permits.available_permits() == self.max
+    }
+}
+
 impl ClientPermit {
     /// The shared per-client token bucket (when `byterate` is configured), used
     /// to throttle this client's relays. All of one client's connections share
@@ -310,6 +354,8 @@ struct ClientState {
     pending_auth: u64,
     /// Signalled each time a reserved check settles, to wake one waiter.
     auth_settled: Arc<Notify>,
+    /// See [`AuthAttempt::worker_permit`].
+    auth_workers: AuthWorkers,
 }
 
 impl ClientState {
@@ -321,6 +367,7 @@ impl ClientState {
             active_connections: 0,
             pending_auth: 0,
             auth_settled: Arc::new(Notify::new()),
+            auth_workers: AuthWorkers::new(0),
         }
     }
 }
@@ -470,6 +517,7 @@ impl ClientState {
         // (which only resets it to full anyway) is safe.
         self.active_connections == 0
             && self.pending_auth == 0
+            && self.auth_workers.is_idle()
             && window_is_prunable(&self.connections, config.connection_rate.as_ref(), now)
             && window_is_prunable(&self.auth_failures, config.auth_failure_rate.as_ref(), now)
             && self.bandwidth.as_ref().is_none_or(|b| {
@@ -491,9 +539,6 @@ fn window_is_prunable(window: &Window, limit: Option<&RateLimit>, now: Instant) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// In-flight cap for tests that are not about the backend's real one.
-    const TEST_CAP: u64 = 8;
     use std::time::Duration;
 
     fn ip() -> IpAddr {
@@ -551,7 +596,7 @@ mod tests {
         let mut evaluated = 0;
         let mut rejected = 0;
         for _ in &permits {
-            match controls.begin_auth_attempt(ip(), TEST_CAP).await {
+            match controls.begin_auth_attempt(ip()).await {
                 Ok(attempt) => {
                     evaluated += 1;
                     attempt.failed();
@@ -571,12 +616,12 @@ mod tests {
         // credentials on the first two free the slots and let it through.
         let controls = auth_limit(2);
         let _permit = controls.admit(ip()).unwrap();
-        let first = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
-        let second = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
+        let first = controls.begin_auth_attempt(ip()).await.unwrap();
+        let second = controls.begin_auth_attempt(ip()).await.unwrap();
 
         let waiting = tokio::spawn({
             let controls = controls.clone();
-            async move { controls.begin_auth_attempt(ip(), TEST_CAP).await }
+            async move { controls.begin_auth_attempt(ip()).await }
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished(), "third check must wait for a slot");
@@ -596,12 +641,12 @@ mod tests {
         // the limit is reached and every waiter is turned away unevaluated.
         let controls = auth_limit(2);
         let _permit = controls.admit(ip()).unwrap();
-        let first = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
-        let second = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
+        let first = controls.begin_auth_attempt(ip()).await.unwrap();
+        let second = controls.begin_auth_attempt(ip()).await.unwrap();
         let waiters: Vec<_> = (0..2)
             .map(|_| {
                 let controls = controls.clone();
-                tokio::spawn(async move { controls.begin_auth_attempt(ip(), TEST_CAP).await })
+                tokio::spawn(async move { controls.begin_auth_attempt(ip()).await })
             })
             .collect();
         tokio::task::yield_now().await;
@@ -621,43 +666,76 @@ mod tests {
     async fn abandoned_check_releases_its_slot_without_counting_as_a_failure() {
         let controls = auth_limit(1);
         let _permit = controls.admit(ip()).unwrap();
-        let abandoned = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
+        let abandoned = controls.begin_auth_attempt(ip()).await.unwrap();
         drop(abandoned); // connection dropped before a verdict
-        let next = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
+        let next = controls.begin_auth_attempt(ip()).await.unwrap();
         next.succeeded();
     }
 
     #[tokio::test]
-    async fn in_flight_checks_are_capped_per_client_without_a_configured_limit() {
-        // No `authfailurerate`: the per-client cap still applies, so one
-        // source cannot occupy the whole verification queue, while another
-        // client is unaffected.
+    async fn work_that_outlives_a_timed_out_check_keeps_its_worker() {
+        // A hash still running after its check timed out occupies a worker, so
+        // it must keep counting against the client that started it — even once
+        // every connection of that client is gone.
+        let controls = AbuseControls::new(RateLimits::default());
+        let permit = controls.admit(ip()).unwrap();
+        let attempt = controls.begin_auth_attempt(ip()).await.unwrap();
+        let running_hash = attempt.worker_permit(1).await;
+        attempt.failed();
+        drop(permit);
+
+        let _permit = controls.admit(ip()).unwrap();
+        let next = controls.begin_auth_attempt(ip()).await.unwrap();
+        let mut waiting = Box::pin(next.worker_permit(1));
+        assert!(
+            poll_once(waiting.as_mut()).await.is_none(),
+            "the running hash still counts"
+        );
+        drop(running_hash);
+        drop(waiting.await);
+    }
+
+    /// Polls `future` once, returning its output if it was ready.
+    async fn poll_once<F: std::future::Future + Unpin>(mut future: F) -> Option<F::Output> {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::pin::Pin::new(&mut future).poll(cx) {
+                std::task::Poll::Ready(output) => Some(output),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn busy_workers_hold_up_neither_reservations_nor_other_clients() {
         let controls = AbuseControls::new(RateLimits::default());
         let _permit = controls.admit(ip()).unwrap();
         let mut held = Vec::new();
-        for _ in 0..TEST_CAP {
-            held.push(controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap());
+        for _ in 0..3 {
+            let attempt = controls.begin_auth_attempt(ip()).await.unwrap();
+            let worker = attempt.worker_permit(3).await;
+            held.push((attempt, worker));
         }
-        let waiting = tokio::spawn({
-            let controls = controls.clone();
-            async move { controls.begin_auth_attempt(ip(), TEST_CAP).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(
-            !waiting.is_finished(),
-            "the cap must make the extra check wait"
-        );
 
+        // Another check from the same client is still reserved at once — it may
+        // be answered from the cache — and only then waits for a worker.
+        let attempt = poll_once(Box::pin(controls.begin_auth_attempt(ip())))
+            .await
+            .expect("a reservation without a limit must not wait")
+            .unwrap();
+        let mut waiting = Box::pin(attempt.worker_permit(3));
+        assert!(poll_once(waiting.as_mut()).await.is_none());
+
+        // Another client has workers of its own.
         let other: IpAddr = "127.0.0.2".parse().unwrap();
         let _other_permit = controls.admit(other).unwrap();
-        controls
-            .begin_auth_attempt(other, TEST_CAP)
+        let other_attempt = controls.begin_auth_attempt(other).await.unwrap();
+        assert!(poll_once(Box::pin(other_attempt.worker_permit(3)))
             .await
-            .unwrap()
-            .succeeded();
+            .is_some());
 
-        held.pop().unwrap().failed();
-        waiting.await.unwrap().unwrap().succeeded();
+        held.pop();
+        drop(waiting.await);
     }
 
     #[test]

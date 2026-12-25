@@ -528,7 +528,7 @@ socks pass "allow-default" {
 | `tls.acme.cache`   | —               | Directory persisting the ACME account and certificates |
 | `tls.acme.staging` | `off`           | Use Let's Encrypt staging (testing; untrusted certs) |
 | `ratelimit.connectionrate` | —        | Per-client TCP accepts as `COUNT/WINDOW_SECONDS`     |
-| `ratelimit.authfailurerate` | —       | Per-client auth failures as `COUNT/WINDOW_SECONDS`. Enforced across parallel connections; independently, a client address has at most 3 userlist password checks (or 16 `auth.command` runs) in progress at once, and further ones wait |
+| `ratelimit.authfailurerate` | —       | Per-client auth failures as `COUNT/WINDOW_SECONDS`. Enforced across parallel connections; independently, a client address has at most 3 userlist password checks (or 16 `auth.command` runs) in progress at once; further ones wait, except logins answered from the credential cache (`auth.cachettl`) |
 | `ratelimit.concurrentconnections` | —  | Per-client concurrent accepted TCP connections       |
 | `ratelimit.byterate` | —             | Per-client bandwidth **throttle** (both directions) as `BYTES/WINDOW_SECONDS`: TCP is shaped (slowed), UDP policed (excess dropped) |
 
