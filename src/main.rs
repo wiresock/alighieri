@@ -203,8 +203,31 @@ fn print_help() {
     println!("(e.g. RUST_LOG=debug). The default level is 'info'.");
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long process exit waits for blocking background work (a file read
+/// stuck on an unresponsive mount, say) before leaving it behind.
+const RUNTIME_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("alighieri: failed to start the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(async_main());
+    // Dropping the runtime waits for every blocking task without limit, so one
+    // stuck read (a reload reading a userlist from a hung network mount) would
+    // keep a server that has finished shutting down from ever exiting. Bound
+    // the wait instead.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    code
+}
+
+async fn async_main() -> ExitCode {
     let command = match parse_args() {
         Ok(command) => command,
         Err(e) => {
@@ -1499,7 +1522,7 @@ fn list_users(target: UserTarget, json: bool) -> ExitCode {
         Ok(target) => target,
         Err(exit) => return exit,
     };
-    let text = match std::fs::read_to_string(&target.userlist) {
+    let text = match alighieri::auth::read_regular_file(&target.userlist) {
         Ok(text) => text,
         Err(error) => {
             return user_failure(
@@ -1554,7 +1577,7 @@ fn verify_user(username: String, target: UserTarget, password_stdin: bool, json:
         Ok(target) => target,
         Err(exit) => return exit,
     };
-    let text = match std::fs::read_to_string(&target.userlist) {
+    let text = match alighieri::auth::read_regular_file(&target.userlist) {
         Ok(text) => text,
         Err(error) => {
             return user_failure(
@@ -1734,7 +1757,10 @@ fn upsert_userlist_entry(
         }
     }
     let _lock = acquire_userlist_lock(userlist).map_err(UserlistMutationError::Update)?;
-    let (existing, existed) = match std::fs::read_to_string(userlist) {
+    // Read through the same no-follow open the backup step uses, so the file
+    // that is parsed here is the file that is backed up and replaced — not
+    // whatever a symlink planted at this path happens to point at.
+    let (existing, existed) = match read_userlist_no_follow(userlist) {
         Ok(text) => (text, true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
         Err(error) => return Err(UserlistMutationError::Read(error)),
@@ -1767,7 +1793,7 @@ fn upsert_userlist_entry(
 
 fn delete_userlist_entry(userlist: &Path, username: &str) -> Result<bool, UserlistMutationError> {
     let _lock = acquire_userlist_lock(userlist).map_err(UserlistMutationError::Update)?;
-    let existing = std::fs::read_to_string(userlist).map_err(UserlistMutationError::Read)?;
+    let existing = read_userlist_no_follow(userlist).map_err(UserlistMutationError::Read)?;
     let mut removed = false;
     let mut lines = Vec::new();
     for existing_line in existing.lines() {
@@ -1805,6 +1831,8 @@ fn userlist_usernames(text: &str) -> alighieri::errors::Result<Vec<String>> {
     // skip malformed plaintext lines or invalid Argon2 directives: lifecycle
     // tooling uses this non-interactive command as its startup preflight.
     UserDb::parse(text)?;
+    // `parse` ignores a leading byte-order mark; so must this listing.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut users = BTreeSet::new();
     for line in text.lines() {
         if let Some(username) = UserDb::entry_username(line) {
@@ -2014,6 +2042,28 @@ fn write_userlist_atomically(
     result
 }
 
+/// Reads the userlist at `path` without following a symbolic link there, and
+/// only if it is a regular file. A leading byte-order mark is dropped, as the
+/// server does when it loads the file: left in place it hides the first entry
+/// from the edit commands, so deleting that user would leave the password valid.
+fn read_userlist_no_follow(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut file = open_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "userlist is not a regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
 /// Opens `path` read-only, refusing a final-component symlink: `O_NOFOLLOW` on
 /// Unix, and `FILE_FLAG_OPEN_REPARSE_POINT` on Windows (which opens a
 /// symlink/reparse point itself instead of following it, so the caller's
@@ -2026,7 +2076,10 @@ pub(crate) fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // `O_NONBLOCK` so that opening a FIFO returns at once instead of
+        // waiting for a writer; callers then reject anything that is not a
+        // regular file. It has no effect on reading a regular file.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -3416,6 +3469,29 @@ mod tests {
         assert!(!userlist_backup_path(&userlist).exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn userlist_edits_refuse_a_fifo_or_symlink_instead_of_reading_it() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Opening a FIFO for reading blocks until a writer appears; both
+        // commands must return an error instead.
+        let fifo = dir.path().join("fifo-users");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(read_userlist_no_follow(&fifo).is_err());
+        assert!(delete_userlist_entry(&fifo, "alice").is_err());
+
+        let real = dir.path().join("users");
+        std::fs::write(&real, "alice:pw\n").unwrap();
+        let link = dir.path().join("link-users");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_userlist_no_follow(&link).is_err());
+        assert!(delete_userlist_entry(&link, "alice").is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "alice:pw\n");
+    }
+
     #[test]
     fn missing_userlist_is_not_reported_as_missing_user() {
         let dir = tempfile::tempdir().unwrap();
@@ -3437,6 +3513,38 @@ mod tests {
             userlist_usernames(&format!("bob:pw\n{hashed}\nbob:other\n# comment\n")).unwrap();
 
         assert_eq!(users, vec!["alice".to_string(), "bob".to_string()]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_user_from_edits() {
+        // The server ignores a leading byte-order mark, so the first entry can
+        // log in. The edit commands must see that same entry, or `user delete`
+        // reports the user as absent while the password keeps working.
+        let dir = tempfile::tempdir().unwrap();
+        let userlist = dir.path().join("users");
+        let text = "\u{feff}alice:old\nbob:pw\n";
+
+        assert_eq!(userlist_usernames(text).unwrap(), vec!["alice", "bob"]);
+
+        std::fs::write(&userlist, text).unwrap();
+        assert_eq!(
+            upsert_userlist_entry(
+                &userlist,
+                "alice",
+                "alice:new",
+                UserlistCreationPolicy::Private,
+            )
+            .unwrap(),
+            UpsertOutcome::Updated
+        );
+        assert_eq!(
+            std::fs::read_to_string(&userlist).unwrap(),
+            "alice:new\nbob:pw\n"
+        );
+
+        std::fs::write(&userlist, text).unwrap();
+        assert!(delete_userlist_entry(&userlist, "alice").unwrap());
+        assert_eq!(std::fs::read_to_string(&userlist).unwrap(), "bob:pw\n");
     }
 
     #[test]

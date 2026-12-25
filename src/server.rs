@@ -410,6 +410,11 @@ impl Server {
             if let Err(e) = stream.set_nodelay(true) {
                 debug!(peer = %peer, error = %e, "failed to set TCP_NODELAY");
             }
+            // Detect a client that vanished without closing, so it cannot hold
+            // a connection slot forever when no idle timeout is configured.
+            if let Err(e) = crate::util::enable_tcp_keepalive(&stream) {
+                debug!(peer = %peer, error = %e, "failed to enable TCP keepalive");
+            }
 
             let metrics = self.metrics.clone();
             let tls_listener = self.tls_listener.clone();
@@ -542,8 +547,27 @@ impl Server {
                     "shutdown: draining in-flight connections"
                 );
                 let drained = tokio::time::timeout(drain_timeout, async {
-                    while let Some(outcome) = conns.join_next().await {
-                        note_task_outcome(outcome);
+                    loop {
+                        tokio::select! {
+                            outcome = conns.join_next() => match outcome {
+                                Some(outcome) => note_task_outcome(outcome),
+                                None => break,
+                            },
+                            // The listening socket stays open until the server
+                            // is dropped, so the kernel keeps completing
+                            // handshakes. Nothing would ever serve those
+                            // connections: accept and close them at once, so a
+                            // client that arrives during the drain fails fast
+                            // instead of hanging until its own timeout.
+                            accepted = self.listener.accept() => match accepted {
+                                Ok((stream, peer)) => {
+                                    debug!(peer = %peer, "shutdown: refusing new connection while draining");
+                                    drop(stream);
+                                }
+                                // Do not spin on a persistent accept error.
+                                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                            },
+                        }
                     }
                 })
                 .await;

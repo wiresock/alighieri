@@ -200,27 +200,51 @@ pub struct UdpAssociateOptions {
     pub strict_reply: bool,
 }
 
+/// How a relay ended, together with the bytes it forwarded before ending.
+///
+/// The byte counts are valid whether or not the relay failed: a connection that
+/// is reset after moving data still moved that data, and the traffic counters
+/// must include it.
+#[derive(Debug)]
+pub(crate) struct RelayEnd {
+    /// Bytes forwarded client→remote.
+    pub(crate) up: u64,
+    /// Bytes forwarded remote→client.
+    pub(crate) down: u64,
+    /// `Ok` for a clean close or idle timeout, `Err` for an I/O failure.
+    pub(crate) result: io::Result<()>,
+}
+
+impl RelayEnd {
+    /// Collapses to the `(up, down)`-or-error shape the generic relays return.
+    #[cfg(any(feature = "plugins", all(feature = "rdp", windows), test))]
+    fn into_result(self) -> io::Result<(u64, u64)> {
+        self.result.map(|()| (self.up, self.down))
+    }
+}
+
 /// Relays data in both directions between `client` and `remote` until both
 /// directions finish (or fail), or — when `idle` is non-zero — until the
-/// connection carries no traffic in either direction for that long. Returns
-/// `(client→remote, remote→client)` byte counts.
-pub async fn relay_tcp(
+/// connection carries no traffic in either direction for that long. The
+/// returned [`RelayEnd`] carries the `client→remote` and `remote→client` byte
+/// counts on every path, including failure.
+pub(crate) async fn relay_tcp(
     client: ClientStream,
     remote: TcpStream,
     idle: Duration,
     throttle: Option<Throttle>,
-) -> io::Result<(u64, u64)> {
+) -> RelayEnd {
     let (rr, rw) = remote.into_split();
     let idle_opt = if idle.is_zero() { None } else { Some(idle) };
 
     match client {
         ClientStream::Tcp(client) => {
             let (cr, cw) = client.into_split();
-            relay_streams(cr, cw, rr, rw, idle_opt, throttle).await
+            relay_streams_counted(cr, cw, rr, rw, idle_opt, throttle).await
         }
         ClientStream::Tls(client) => {
             let (cr, cw) = tokio::io::split(client);
-            relay_streams(cr, cw, rr, rw, idle_opt, throttle).await
+            relay_streams_counted(cr, cw, rr, rw, idle_opt, throttle).await
         }
     }
 }
@@ -263,15 +287,36 @@ where
     R: AsyncRead + AsyncWrite + Unpin,
     F: Future<Output = io::Result<()>>,
 {
+    relay_generic_until_counted(client, remote, idle, throttle, closed)
+        .await
+        .into_result()
+}
+
+/// [`relay_generic_until`], but reporting the forwarded byte counts even when
+/// the relay ends with an error.
+#[cfg(all(feature = "rdp", any(windows, test)))]
+pub(crate) async fn relay_generic_until_counted<C, R, F>(
+    client: C,
+    remote: R,
+    idle: Duration,
+    throttle: Option<Throttle>,
+    closed: F,
+) -> RelayEnd
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = io::Result<()>>,
+{
     let (cr, cw) = tokio::io::split(client);
     let (rr, rw) = tokio::io::split(remote);
     let idle = if idle.is_zero() { None } else { Some(idle) };
-    relay_streams_until(cr, cw, rr, rw, idle, throttle, closed, true).await
+    relay_streams_until_counted(cr, cw, rr, rw, idle, throttle, closed, true).await
 }
 
 /// The idle timeout applies to the connection as a whole: traffic in either
 /// direction keeps it alive, matching Dante's `iotimeout`. A coarse watchdog
 /// enforces it so the hot copy loops never re-arm timers per read.
+#[cfg(any(feature = "plugins", test))]
 async fn relay_streams<CR, CW, RR, RW>(
     client_read: CR,
     client_write: CW,
@@ -286,7 +331,33 @@ where
     RR: AsyncRead + Unpin,
     RW: AsyncWrite + Unpin,
 {
-    relay_streams_until(
+    relay_streams_counted(
+        client_read,
+        client_write,
+        remote_read,
+        remote_write,
+        idle,
+        throttle,
+    )
+    .await
+    .into_result()
+}
+
+async fn relay_streams_counted<CR, CW, RR, RW>(
+    client_read: CR,
+    client_write: CW,
+    remote_read: RR,
+    remote_write: RW,
+    idle: Option<Duration>,
+    throttle: Option<Throttle>,
+) -> RelayEnd
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    RR: AsyncRead + Unpin,
+    RW: AsyncWrite + Unpin,
+{
+    relay_streams_until_counted(
         client_read,
         client_write,
         remote_read,
@@ -299,8 +370,41 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn relay_streams_until<CR, CW, RR, RW, F>(
+    client_read: CR,
+    client_write: CW,
+    remote_read: RR,
+    remote_write: RW,
+    idle: Option<Duration>,
+    throttle: Option<Throttle>,
+    closed: F,
+    strict_shutdown: bool,
+) -> io::Result<(u64, u64)>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    RR: AsyncRead + Unpin,
+    RW: AsyncWrite + Unpin,
+    F: Future<Output = io::Result<()>>,
+{
+    relay_streams_until_counted(
+        client_read,
+        client_write,
+        remote_read,
+        remote_write,
+        idle,
+        throttle,
+        closed,
+        strict_shutdown,
+    )
+    .await
+    .into_result()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_streams_until_counted<CR, CW, RR, RW, F>(
     mut client_read: CR,
     mut client_write: CW,
     mut remote_read: RR,
@@ -309,7 +413,7 @@ async fn relay_streams_until<CR, CW, RR, RW, F>(
     throttle: Option<Throttle>,
     closed: F,
     strict_shutdown: bool,
-) -> io::Result<(u64, u64)>
+) -> RelayEnd
 where
     CR: AsyncRead + Unpin,
     CW: AsyncWrite + Unpin,
@@ -346,11 +450,14 @@ where
     // return immediately so the caller drops the streams. A graceful shutdown
     // here could wait forever for RDP receive credit (or a stalled TLS flush)
     // after the watchdog has already stopped polling.
-    result?;
-    Ok((
-        up_total.load(Ordering::Relaxed),
-        down_total.load(Ordering::Relaxed),
-    ))
+    //
+    // The totals are reported on every path: bytes forwarded before a reset
+    // were still forwarded, so the caller's traffic counters must see them.
+    RelayEnd {
+        up: up_total.load(Ordering::Relaxed),
+        down: down_total.load(Ordering::Relaxed),
+        result,
+    }
 }
 
 /// Drives both copy directions to completion, failing fast on errors.
@@ -506,8 +613,33 @@ where
         if let Some(throttle) = throttle {
             shaped_wait(throttle.reserve(n as u64), activity, idle).await;
         }
-        w.write_all(&buf[..n]).await?;
-        total.fetch_add(n as u64, Ordering::Relaxed);
+        // Write in a loop rather than `write_all` so every accepted piece
+        // refreshes the activity clock: a sink that is slow but progressing is
+        // traffic, and the idle and post-close watchdogs must not cut it off
+        // mid-chunk.
+        let mut written = 0;
+        while written < n {
+            let accepted = w.write(&buf[written..n]).await?;
+            if accepted == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            written += accepted;
+            total.fetch_add(accepted as u64, Ordering::Relaxed);
+            activity.mark();
+        }
+        // A buffering writer (the TLS listener's rustls stream, an RDP logical
+        // stream) reports bytes as written once they are queued, not once they
+        // are on the wire. Without a flush the tail of a burst can sit in that
+        // buffer until the next write or the final shutdown — indefinitely if
+        // the source then goes quiet (a keep-alive response, a paused stream).
+        // On a plain TCP half this is a no-op.
+        //
+        // Known limit: such a writer makes its real progress inside this
+        // flush, where nothing marks activity, so a buffering sink is still
+        // measured per chunk (it must drain one read buffer per idle period)
+        // rather than per accepted piece like a plain socket.
+        w.flush().await?;
+        activity.mark();
     }
     if strict_shutdown {
         w.shutdown().await
@@ -1888,6 +2020,198 @@ mod tests {
             "expected ~2s of shaping, got {:?}",
             start.elapsed()
         );
+    }
+
+    /// A writer that, like a TLS stream, accepts bytes into an internal buffer
+    /// and only hands them on when flushed.
+    struct BufferedUntilFlush {
+        pending: Vec<u8>,
+        delivered: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for BufferedUntilFlush {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.pending.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let pending = std::mem::take(&mut self.pending);
+            self.delivered.lock().unwrap().extend_from_slice(&pending);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_direction_flushes_a_buffering_writer_while_the_source_stays_open() {
+        // Regression: the TLS listener's writer buffers accepted bytes. Without a
+        // flush after each write the tail of a burst stayed in that buffer until
+        // the source sent more or closed — a stalled download when the origin
+        // keeps the connection open.
+        let (mut source, mut reader) = tokio::io::duplex(64 * 1024);
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = BufferedUntilFlush {
+            pending: Vec::new(),
+            delivered: Arc::clone(&delivered),
+        };
+        let activity = ActivityClock::new();
+        let total = AtomicU64::new(0);
+
+        let payload = vec![0xA5u8; 40_000];
+        let copy = copy_direction(
+            &mut reader,
+            &mut writer,
+            None,
+            &activity,
+            &total,
+            None,
+            true,
+        );
+        tokio::pin!(copy);
+
+        source.write_all(&payload).await.unwrap();
+        // The source stays open and silent. Everything it sent must still come
+        // out the far side without waiting for EOF.
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut copy => panic!("copy ended early: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+                if delivered.lock().unwrap().len() == payload.len() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "only {} of {} bytes delivered while the source stayed open",
+            delivered.lock().unwrap().len(),
+            payload.len()
+        );
+        assert_eq!(*delivered.lock().unwrap(), payload);
+        assert_eq!(total.load(Ordering::Relaxed), payload.len() as u64);
+    }
+
+    /// A writer that accepts one byte per call, each after a pause: slow, but
+    /// always progressing.
+    struct TrickleWriter {
+        nap: Pin<Box<tokio::time::Sleep>>,
+        step: Duration,
+        accepted: usize,
+    }
+
+    impl AsyncWrite for TrickleWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.nap.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let next = tokio::time::Instant::now() + self.step;
+            self.nap.as_mut().reset(next);
+            self.accepted += 1;
+            Poll::Ready(Ok(buf.len().min(1)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_but_progressing_sink_is_not_cut_off_by_the_idle_watchdog() {
+        // One chunk that takes far longer than the idle limit to drain, a byte at
+        // a time. Each accepted byte is traffic, so the watchdog must let it
+        // finish instead of ending the relay mid-chunk.
+        let idle = Duration::from_secs(2);
+        let step = Duration::from_millis(500);
+        let data = [7u8; 40]; // 40 bytes * 0.5 s = 20 s, ten idle limits
+        let mut reader = &data[..];
+        let mut writer = TrickleWriter {
+            nap: Box::pin(tokio::time::sleep(step)),
+            step,
+            accepted: 0,
+        };
+        let activity = ActivityClock::new();
+        let total = AtomicU64::new(0);
+
+        let down = copy_direction(
+            &mut reader,
+            &mut writer,
+            None,
+            &activity,
+            &total,
+            Some(idle),
+            true,
+        );
+        let up = async { Ok::<(), io::Error>(()) };
+        relay_both_until(up, down, Some(idle), &activity, std::future::pending())
+            .await
+            .unwrap();
+
+        assert_eq!(total.load(Ordering::Relaxed), data.len() as u64);
+        assert_eq!(writer.accepted, data.len());
+    }
+
+    #[tokio::test]
+    async fn relay_reports_bytes_forwarded_before_an_error() {
+        // A relay that fails after moving data must still report that data, so
+        // the traffic counters do not silently lose reset connections.
+        struct FailAfter {
+            data: &'static [u8],
+            sent: bool,
+        }
+        impl AsyncRead for FailAfter {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.sent {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+                self.sent = true;
+                buf.put_slice(self.data);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let end = relay_streams_until_counted(
+            FailAfter {
+                data: b"hello",
+                sent: false,
+            },
+            tokio::io::sink(),
+            tokio::io::empty(),
+            tokio::io::sink(),
+            None,
+            None,
+            std::future::pending(),
+            false,
+        )
+        .await;
+
+        assert_eq!(
+            end.result.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!((end.up, end.down), (5, 0));
     }
 
     #[tokio::test(start_paused = true)]

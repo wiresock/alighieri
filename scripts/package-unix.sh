@@ -118,7 +118,32 @@ if [[ "$os" == "macos" ]]; then
 fi
 
 if [[ "$make_archive" -eq 1 ]]; then
-  tar czf "$dir.tar.gz" "$dir"
+  # Record every entry as uid/gid 0 with no account names, instead of the
+  # build runner's uid, gid, and user name. GNU tar (Linux runners) and bsdtar
+  # (macOS runners) spell the options, and print the owner columns of a
+  # verbose listing, differently.
+  tar_version="$(tar --version 2>/dev/null || true)"
+  if [[ "$tar_version" == *"GNU tar"* ]]; then
+    tar_owner_flags=(--owner=0 --group=0 --numeric-owner)
+    tar_listing="gnu"
+  elif [[ "$tar_version" == *"bsdtar"* ]]; then
+    tar_owner_flags=(--uid 0 --gid 0 --numeric-owner)
+    tar_listing="bsd"
+  else
+    echo "unsupported tar (need GNU tar or bsdtar for owner-neutral archives): ${tar_version%%$'\n'*}" >&2
+    exit 1
+  fi
+  tar "${tar_owner_flags[@]}" -czf "$dir.tar.gz" "$dir"
+  archive_owners="$(
+    tar --numeric-owner -tvzf "$dir.tar.gz" \
+      | awk -v listing="$tar_listing" \
+        '{ if (listing == "gnu") print $2; else print $3 "/" $4 }' \
+      | sort -u
+  )"
+  if [[ "$archive_owners" != "0/0" ]]; then
+    echo "archive entries must be owned by 0/0, found: ${archive_owners//$'\n'/ }" >&2
+    exit 1
+  fi
   archive_contents="$(tar tzf "$dir.tar.gz")"
   while IFS= read -r path; do
     rel="${path#"$dir"/}"

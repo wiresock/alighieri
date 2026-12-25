@@ -13,9 +13,9 @@
 # Run it from a repository checkout, or from a Linux release archive, which
 # bundles this helper, the matching prebuilt binary, and the default config.
 # In a complete release archive the helper automatically selects the bundled
-# ./alighieri binary. A checkout without a prebuilt binary builds with Cargo and
-# may fetch its locked dependencies, but the helper never clones a mutable
-# repository branch or downloads a replacement lifecycle script.
+# ./alighieri binary. A checkout without an up-to-date prebuilt binary builds
+# with Cargo and may fetch its locked dependencies, but the helper never clones a
+# mutable repository branch or downloads a replacement lifecycle script.
 #
 # Configuration constants are intentionally NOT read from the environment:
 # this script runs as root, and honouring env overrides would widen the attack
@@ -34,6 +34,14 @@ LOG_DIR="/var/log/alighieri"
 # systemd StateDirectory: created on start, owned by the service user, and kept
 # writable under ProtectSystem=strict. Holds the ACME certificate cache.
 STATE_DIR="/var/lib/${SERVICE_NAME}"
+# Descriptor limits written into the unit as soft:hard. Every relayed connection
+# holds two sockets (client and upstream) besides listeners, DNS, and log files,
+# so systemd's default soft limit of 1024 cannot serve the server's default
+# maxconnections of 1024. The hard limit is systemd's own usual default: the
+# server raises its soft limit further when maxconnections needs it, and a lower
+# hard limit here would stop it from doing so.
+SERVICE_NOFILE_LIMIT=65536
+SERVICE_NOFILE_HARD_LIMIT=524288
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 CONFIG_FILE="${CONFIG_DIR}/${SERVICE_NAME}.conf"
 
@@ -55,6 +63,8 @@ ACTION="auto"
 COMMAND_SEEN=0
 STAGED_BIN=""
 STAGED_FS_HELPER=""
+STAGED_FS_HELPER_DIR=""
+STAGED_FS_HELPER_REJECTED=""
 STAGED_UNIT=""
 UNIT_CANDIDATE_GUARD=""
 UNIT_CANDIDATE_SNAPSHOT=""
@@ -195,6 +205,29 @@ existing_install_directory_for_binary() {
     printf '%s' "$directory"
 }
 
+# --no-restart and --no-start each change exactly one command. Accepting them
+# elsewhere would silently ignore the operator's intent (for example,
+# `install --no-restart` still restarts the service), so reject the mismatch.
+# With no command the helper may run install or open the menu, whose upgrade
+# and reconfigure entries honour the flags, so both remain valid there.
+validate_activation_flag_scope() {
+    local action="$1" restart_on_upgrade="$2" start_on_install="$3"
+    if [ "$restart_on_upgrade" -eq 0 ]; then
+        case "$action" in
+            upgrade | auto) ;;
+            install) die "--no-restart is valid only with the upgrade command (install takes --no-start)" ;;
+            *) die "--no-restart is valid only with the upgrade command" ;;
+        esac
+    fi
+    if [ "$start_on_install" -eq 0 ]; then
+        case "$action" in
+            install | auto) ;;
+            upgrade) die "--no-start is valid only with the install command (upgrade takes --no-restart)" ;;
+            *) die "--no-start is valid only with the install command" ;;
+        esac
+    fi
+}
+
 usage() {
     cat <<EOF
 alighieri.sh — install, upgrade, and uninstall Alighieri as a systemd service.
@@ -299,6 +332,7 @@ if [ "$CONFIG_EXPLICIT" -eq 1 ]; then
     esac
     validate_exec_start_path "--config" "$INSTALL_CONFIG"
 fi
+validate_activation_flag_scope "$ACTION" "$RESTART_ON_UPGRADE" "$START_ON_INSTALL"
 
 BIN_DIR="$(install_bin_dir_for_prefix "$PREFIX")" ||
     die "could not derive an install directory from --prefix: $PREFIX"
@@ -350,8 +384,8 @@ prepare_mutating_lifecycle_command() {
     acquire_lifecycle_lock
     if [ -e "${UNIT_FILE}.migration" ] || [ -L "${UNIT_FILE}.migration" ]; then
         resolve_installer_fs_helper_source
-        stage_installer_fs_helper "/run/${SERVICE_NAME}" ||
-            die "could not stage the privileged installer companion for transaction recovery"
+        stage_installer_fs_helper_for_recovery ||
+            die "could not stage the privileged installer companion for transaction recovery: ${STAGED_FS_HELPER_REJECTED}. It needs a root-controlled directory that permits execution; remount one of those with exec, then retry"
     fi
     recover_interrupted_legacy_unit_transaction
 }
@@ -1088,8 +1122,31 @@ stage_executable_copy() {
 # release archive. Stage it in a root-controlled directory with no access for
 # non-root users, and prove its script/CLI protocol before any unit pathname is
 # mutated. Cleanup retains it until journal recovery or rollback is complete.
+staged_fs_helper_metadata() {
+    command stat -L -c '%u %g %a' -- "$1"
+}
+
+# Install the companion at the exact absent path in STAGED_FS_HELPER and run it
+# once. Returns 126 when the kernel refuses to execute it there (a noexec
+# mount), 2 when it runs but does not speak this script's protocol, and 1 for
+# every other failure.
+install_and_probe_staged_fs_helper() {
+    local metadata protocol status=0
+    [ ! -e "$STAGED_FS_HELPER" ] && [ ! -L "$STAGED_FS_HELPER" ] || return 1
+    install_file_command -o root -g root -m 700 -- \
+        "$INSTALLER_FS_HELPER_SOURCE" "$STAGED_FS_HELPER" || return 1
+    [ -f "$STAGED_FS_HELPER" ] && [ ! -L "$STAGED_FS_HELPER" ] || return 1
+    metadata="$(staged_fs_helper_metadata "$STAGED_FS_HELPER" 2>/dev/null)" ||
+        return 1
+    [ "$metadata" = "0 0 700" ] || return 1
+    protocol="$("$STAGED_FS_HELPER" protocol-version 2>/dev/null)" || status=$?
+    [ "$status" -ne 126 ] || return 126
+    [ "$status" -eq 0 ] && [ "$protocol" = "$INSTALLER_FS_HELPER_PROTOCOL" ] ||
+        return 2
+}
+
 stage_installer_fs_helper() {
-    local destination_base="$1" metadata protocol destination_parent
+    local destination_base="$1" destination_parent
     if [ -n "$STAGED_FS_HELPER" ]; then
         hardlink_utility_available
         return
@@ -1102,15 +1159,114 @@ stage_installer_fs_helper() {
     destination_parent="$(dirname -- "$destination_base")" || return 1
     require_safe_binary_directory "$destination_parent"
     STAGED_FS_HELPER="${destination_base}.installer-fs.$$"
-    [ ! -e "$STAGED_FS_HELPER" ] && [ ! -L "$STAGED_FS_HELPER" ] || return 1
-    install_file_command -o root -g root -m 700 -- \
-        "$INSTALLER_FS_HELPER_SOURCE" "$STAGED_FS_HELPER" || return 1
-    [ -f "$STAGED_FS_HELPER" ] && [ ! -L "$STAGED_FS_HELPER" ] || return 1
-    metadata="$(command stat -L -c '%u %g %a' -- "$STAGED_FS_HELPER" 2>/dev/null)" ||
+    install_and_probe_staged_fs_helper
+}
+
+# Journal recovery runs before the command knows which install directory the
+# interrupted transaction used, so it cannot stage beside the service binary as
+# install and upgrade do. It used to stage in /run, chosen because that tmpfs
+# always exists and only root can write to it; but Debian and Ubuntu mount /run
+# noexec, so the companion could not start exactly when recovery needed it.
+#
+# Keep the property that mattered (no non-root user can create, replace, or
+# read the staged file) without depending on one mount: try these directories
+# in order and use the first that is root-controlled along its whole physical
+# chain and actually executes the companion. The requested install directory
+# comes first because the service binary must already be runnable from there;
+# /run stays last for systems where it permits execution.
+installer_fs_recovery_stage_parents() {
+    printf '%s\n' "$BIN_DIR" /usr/local/libexec /usr/libexec /usr/lib /var/lib /run
+}
+
+# Create a private directory for the recovery copy. The parent was just
+# verified as root-owned and not group- or world-writable, so nobody else can
+# pre-create, replace, or redirect the new entry; confirm anyway that it is a
+# physical root-owned mode-700 directory before anything is executed from it.
+create_private_fs_helper_directory() {
+    local parent="$1" directory
+    directory="$(command mktemp -d -- \
+        "$(join_path_child "$parent" ".${INSTALLER_FS_HELPER_NAME}.XXXXXX")" \
+        2>/dev/null)" || return 1
+    if ! legacy_transaction_directory_is_safe "$directory"; then
+        command rmdir -- "$directory" 2>/dev/null || true
         return 1
-    [ "$metadata" = "0 0 700" ] || return 1
-    protocol="$("$STAGED_FS_HELPER" protocol-version 2>/dev/null)" || return 1
-    [ "$protocol" = "$INSTALLER_FS_HELPER_PROTOCOL" ]
+    fi
+    printf '%s' "$directory"
+}
+
+reject_fs_helper_stage_parent() {
+    STAGED_FS_HELPER_REJECTED="${STAGED_FS_HELPER_REJECTED:+$STAGED_FS_HELPER_REJECTED; }$1"
+}
+
+discard_staged_fs_helper() {
+    if [ -n "$STAGED_FS_HELPER" ]; then
+        command rm -f -- "$STAGED_FS_HELPER" 2>/dev/null || true
+        STAGED_FS_HELPER=""
+    fi
+    if [ -n "$STAGED_FS_HELPER_DIR" ]; then
+        command rmdir -- "$STAGED_FS_HELPER_DIR" 2>/dev/null || true
+        STAGED_FS_HELPER_DIR=""
+    fi
+}
+
+stage_installer_fs_helper_for_recovery() {
+    local parent seen=' ' status
+    local -a parents=()
+    STAGED_FS_HELPER_REJECTED=""
+    if [ -n "$STAGED_FS_HELPER" ]; then
+        hardlink_utility_available
+        return
+    fi
+    if [ -z "$INSTALLER_FS_HELPER_SOURCE" ] ||
+        [ ! -f "$INSTALLER_FS_HELPER_SOURCE" ] ||
+        [ -L "$INSTALLER_FS_HELPER_SOURCE" ]; then
+        reject_fs_helper_stage_parent "the companion source is missing or unsafe"
+        return 1
+    fi
+    # Collect the candidates first so the companion started below never
+    # inherits the list as its standard input.
+    while IFS= read -r parent; do
+        parents+=("$parent")
+    done < <(installer_fs_recovery_stage_parents)
+    for parent in "${parents[@]}"; do
+        case "$seen" in *" $parent "*) continue ;; esac
+        seen="${seen}${parent} "
+        if ! binary_directory_exists "$parent"; then
+            reject_fs_helper_stage_parent "$parent is missing"
+            continue
+        fi
+        # The trust check exits on rejection; contain that in a subshell so an
+        # unsuitable candidate only moves on to the next one.
+        if ! (require_safe_binary_directory "$parent") >/dev/null 2>&1; then
+            reject_fs_helper_stage_parent "$parent is not a physical root-controlled directory"
+            continue
+        fi
+        if ! STAGED_FS_HELPER_DIR="$(create_private_fs_helper_directory "$parent")"; then
+            STAGED_FS_HELPER_DIR=""
+            reject_fs_helper_stage_parent "$parent: could not create a private directory"
+            continue
+        fi
+        STAGED_FS_HELPER="$(join_path_child "$STAGED_FS_HELPER_DIR" "$INSTALLER_FS_HELPER_NAME")"
+        status=0
+        install_and_probe_staged_fs_helper || status=$?
+        [ "$status" -ne 0 ] || return 0
+        discard_staged_fs_helper
+        case "$status" in
+            126)
+                reject_fs_helper_stage_parent "$parent does not permit execution (noexec mount?)"
+                ;;
+            2)
+                # A companion that runs but answers with another protocol is
+                # the wrong build; no other directory can change that.
+                reject_fs_helper_stage_parent "the companion ran from $parent but did not report protocol $INSTALLER_FS_HELPER_PROTOCOL"
+                return 1
+                ;;
+            *)
+                reject_fs_helper_stage_parent "$parent: could not install the companion"
+                ;;
+        esac
+    done
+    return 1
 }
 
 copy_regular_file_to_absent_path() {
@@ -2667,10 +2823,7 @@ cleanup() {
             fi
         fi
     fi
-    if [ -n "$STAGED_FS_HELPER" ]; then
-        command rm -f -- "$STAGED_FS_HELPER" 2>/dev/null || true
-        STAGED_FS_HELPER=""
-    fi
+    discard_staged_fs_helper
     if ! close_binary_commit_descriptor; then
         warn "could not close the binary commit descriptor"
     fi
@@ -3184,10 +3337,28 @@ require_checkout() {
         die "no matching binary found; extract the complete Linux release archive or run from an Alighieri checkout (an explicit --binary still requires one of those for the installer companion)"
 }
 
+# Print the first checkout source that is newer than the given build, and
+# succeed only when there is one. Reusing target/release is a documented
+# convenience (build as yourself, then run this helper with sudo), but after a
+# `git pull` or a local edit that file is the previous program. Comparing
+# modification times is the same freshness rule Cargo applies, needs no
+# toolchain, and never executes the unprivileged checkout's binary as root.
+checkout_build_stale_source() {
+    local build="$1" newer
+    newer="$(command find \
+        "${REPO_ROOT}/Cargo.toml" "${REPO_ROOT}/Cargo.lock" \
+        "${REPO_ROOT}/build.rs" "${REPO_ROOT}/src" \
+        -type f -newer "$build" 2>/dev/null || true)"
+    [ -n "$newer" ] || return 1
+    printf '%s' "${newer%%$'\n'*}"
+}
+
 # Locate the binary to install/upgrade from: an explicit --binary, the binary
-# bundled beside this helper in a release archive, a prebuilt checkout binary,
-# or a fresh Cargo build from the checkout.
+# bundled beside this helper in a release archive, an up-to-date prebuilt
+# checkout binary, or a Cargo build from the checkout. An explicit --binary is
+# always taken as given.
 resolve_source_binary() {
+    local checkout_build="${REPO_ROOT}/target/release/${SERVICE_NAME}" stale_source
     if [ -n "$BINARY" ]; then
         # A regular file is enough; install sets mode 755 on the destination, so
         # the source need not already carry the exec bit (e.g. unzipped artifact).
@@ -3199,13 +3370,18 @@ resolve_source_binary() {
         info "using bundled release binary $BINARY"
         return
     fi
-    if [ -x "${REPO_ROOT}/target/release/${SERVICE_NAME}" ]; then
-        BINARY="${REPO_ROOT}/target/release/${SERVICE_NAME}"
-        return
+    if [ -x "$checkout_build" ]; then
+        if ! stale_source="$(checkout_build_stale_source "$checkout_build")"; then
+            BINARY="$checkout_build"
+            return
+        fi
+        # Cargo is incremental, so this costs little when only the timestamps
+        # moved, and it fails loudly rather than installing an older program.
+        info "$checkout_build is older than $stale_source; rebuilding so the checkout's current sources are installed (pass --binary to install an exact file instead)"
     fi
     require_checkout
     build_from_source
-    BINARY="${REPO_ROOT}/target/release/${SERVICE_NAME}"
+    BINARY="$checkout_build"
 }
 
 resolve_installer_fs_helper_source() {
@@ -3259,7 +3435,7 @@ build_from_source() {
     fi
 
     command -v cargo >/dev/null 2>&1 ||
-        die "no --binary given, ${REPO_ROOT}/target/release/${SERVICE_NAME} not built, and cargo not found; install a Rust toolchain or pass --binary"
+        die "no --binary given, ${REPO_ROOT}/target/release/${SERVICE_NAME} is missing or older than its sources, and cargo not found; install a Rust toolchain or pass --binary"
     if [ "$(id -u)" -eq 0 ]; then
         warn "building from source as root; cargo runs third-party build scripts — prefer a prebuilt binary via --binary"
     fi
@@ -3958,6 +4134,10 @@ followup_install_command() {
 # Needs neither root nor systemd. Exits nonzero if any case is wrong.
 run_selftest() {
     local failures=0 sandbox_call hidden_path visible_path expected_arg
+
+    # Service activation samples the unit across a real-time settle window. The
+    # cases below drive it with a mock systemctl and must not wait for it.
+    service_settle_delay() { :; }
 
     if [ -n "${ALIGHIERI_INSTALLER_FS_HELPER_TEST_BIN:-}" ]; then
         local helper_test_bin="$ALIGHIERI_INSTALLER_FS_HELPER_TEST_BIN" helper_protocol="" \
@@ -4929,9 +5109,142 @@ run_selftest() {
 
     # A prepared authenticated deployment must reload the unit but neither
     # enable nor start it. The ordinary second install performs all three.
+    # start additionally samples is-active across the settle window.
     _check_install_activation 0 "daemon-reload"
     _check_install_activation 1 \
-        "daemon-reload|enable ${SERVICE_NAME}.service|restart ${SERVICE_NAME}.service"
+        "daemon-reload|enable ${SERVICE_NAME}.service|restart ${SERVICE_NAME}.service|is-active --quiet ${SERVICE_NAME}.service|is-active --quiet ${SERVICE_NAME}.service|is-active --quiet ${SERVICE_NAME}.service"
+
+    _check_restart_verification() { # description failing-step expected-status expected-calls
+        local description="$1" fail_step="$2" want_status="$3" want_calls="$4" \
+              calls="" checks=0 status=0
+        systemctl() {
+            calls="${calls}${calls:+|}${1:-}"
+            case "${1:-}" in
+                restart) [ "$fail_step" != restart ] ;;
+                is-active)
+                    checks=$((checks + 1))
+                    [ "$fail_step" != "is-active-$checks" ]
+                    ;;
+            esac
+        }
+        restart_and_verify_service || status=$?
+        unset -f systemctl
+        if [ "$status" = "$want_status" ] && [ "$calls" = "$want_calls" ]; then
+            printf 'ok   restart verification: %s -> status %s after %s\n' \
+                "$description" "$status" "$calls"
+        else
+            printf 'FAIL restart verification: %s: got status %s after [%s], want %s after [%s]\n' \
+                "$description" "$status" "$calls" "$want_status" "$want_calls"
+            failures=$((failures + 1))
+        fi
+    }
+    _check_restart_verification "a service that stays active" \
+        none 0 "restart|is-active|is-active|is-active"
+    _check_restart_verification "a rejected restart job" restart 1 "restart"
+    _check_restart_verification "a start-up crash caught by the first sample" \
+        is-active-1 1 "restart|is-active"
+    _check_restart_verification "a crash caught by the last sample" \
+        is-active-3 1 "restart|is-active|is-active|is-active"
+    unset -f _check_restart_verification
+
+    _check_failed_start_is_reported() {
+        local output saved_start="$START_ON_INSTALL" result=0
+        systemctl() { [ "${1:-}" != is-active ]; }
+        START_ON_INSTALL=1
+        if output="$(activate_prevalidated_service 2>&1)"; then result=1; fi
+        START_ON_INSTALL="$saved_start"
+        unset -f systemctl
+        if [ "$result" -eq 0 ] &&
+            printf '%s\n' "$output" | grep -Fq 'did not stay running' &&
+            printf '%s\n' "$output" |
+                grep -Fq "systemctl status ${SERVICE_NAME}.service" &&
+            printf '%s\n' "$output" |
+                grep -Fq "journalctl -u ${SERVICE_NAME}.service" &&
+            ! printf '%s\n' "$output" | grep -Fq 'installed and running'; then
+            printf 'ok   install fails with status/journal guidance when the service does not stay running\n'
+        else
+            printf 'FAIL install reported success for a service that did not stay running: %s\n' \
+                "$output"
+            failures=$((failures + 1))
+        fi
+    }
+    _check_failed_start_is_reported
+    unset -f _check_failed_start_is_reported
+
+    _check_flag_scope() { # action restart-on-upgrade start-on-install expected
+        local got=accept
+        (validate_activation_flag_scope "$1" "$2" "$3") >/dev/null 2>&1 || got=reject
+        if [ "$got" = "$4" ]; then
+            printf 'ok   activation flag scope: %s restart=%s start=%s -> %s\n' \
+                "$1" "$2" "$3" "$got"
+        else
+            printf 'FAIL activation flag scope: %s restart=%s start=%s -> %s (want %s)\n' \
+                "$1" "$2" "$3" "$got" "$4"
+            failures=$((failures + 1))
+        fi
+    }
+    _check_flag_scope install 1 1 accept
+    _check_flag_scope install 1 0 accept
+    _check_flag_scope install 0 1 reject
+    _check_flag_scope upgrade 0 1 accept
+    _check_flag_scope upgrade 1 0 reject
+    _check_flag_scope uninstall 0 1 reject
+    _check_flag_scope uninstall 1 0 reject
+    _check_flag_scope status 0 1 reject
+    _check_flag_scope status 1 0 reject
+    _check_flag_scope __selftest 1 0 reject
+    # No command: fresh install or the menu's upgrade/reconfigure use them.
+    _check_flag_scope auto 0 0 accept
+    unset -f _check_flag_scope
+
+    _check_unit_descriptor_limit() {
+        local limit_tmp unit section result=0 warning
+        limit_tmp="$(mktemp -d)"
+        unit="$limit_tmp/alighieri.service"
+        write_unit /usr/local/bin/alighieri /etc/alighieri/alighieri.conf 0 "$unit" ||
+            result=1
+        section="$(awk '/^\[/ { section = $0 } /^LimitNOFILE=/ { print section "|" $0 }' \
+            "$unit")"
+        [ "$section" = "[Service]|LimitNOFILE=65536:524288" ] || result=1
+        # Released templates are byte-exact fingerprints and must not gain it.
+        if render_legacy_unit_v0_1 /a /b | grep -q '^LimitNOFILE=' ||
+            render_legacy_unit_v0_2_to_v0_4 /a /b '' | grep -q '^LimitNOFILE='; then
+            result=1
+        fi
+        command rm -f -- "$unit"
+        command rmdir -- "$limit_tmp"
+
+        _descriptor_warning() { # mocked hard LimitNOFILE value, or "fail"
+            local value="$1"
+            systemctl() {
+                [ "$value" != fail ] || return 1
+                case " $* " in
+                    *' --property=LimitNOFILE '*) ;;
+                    *) return 1 ;;
+                esac
+                printf '%s\n' "$value"
+            }
+            warn_low_descriptor_limit 2>&1
+            unset -f systemctl
+        }
+        warning="$(_descriptor_warning 4096)"
+        case "$warning" in
+            *'4096 open files'*'LimitNOFILE=65536:524288'*' install') ;;
+            *) result=1 ;;
+        esac
+        for warning in 65536 524288 infinity 18446744073709551615 '' fail; do
+            [ -z "$(_descriptor_warning "$warning")" ] || result=1
+        done
+        unset -f _descriptor_warning
+        if [ "$result" -eq 0 ]; then
+            printf 'ok   generated unit raises LimitNOFILE and upgrade flags an older low limit\n'
+        else
+            printf 'FAIL generated unit descriptor limit or its upgrade warning\n'
+            failures=$((failures + 1))
+        fi
+    }
+    _check_unit_descriptor_limit
+    unset -f _check_unit_descriptor_limit
 
     _check_exec_start_dropin_guard() {
         local saved_unit="$UNIT_FILE" mock_effective_payload="" \
@@ -6280,6 +6593,175 @@ run_selftest() {
     _check_release_archive_binary_selection
     unset -f _check_release_archive_binary_selection
 
+    _check_checkout_build_freshness() {
+        local build_tmp checkout_build explicit REPO_ROOT
+        build_tmp="$(mktemp -d)"
+        REPO_ROOT="$build_tmp"
+        checkout_build="$build_tmp/target/release/alighieri"
+        explicit="$build_tmp/operator-selected"
+        command mkdir -p -- "$build_tmp/doc" "$build_tmp/src" \
+            "$build_tmp/target/release"
+        printf '%s\n' manifest >"$build_tmp/Cargo.toml"
+        printf '%s\n' lock >"$build_tmp/Cargo.lock"
+        printf '%s\n' config >"$build_tmp/doc/alighieri.conf"
+        printf '%s\n' source >"$build_tmp/src/main.rs"
+        printf '%s\n' built >"$checkout_build"
+        printf '%s\n' explicit >"$explicit"
+        command chmod 755 -- "$checkout_build"
+        command touch -t 202001010000 -- "$build_tmp/Cargo.toml" \
+            "$build_tmp/Cargo.lock" "$build_tmp/doc/alighieri.conf" \
+            "$build_tmp/src/main.rs"
+
+        if (
+            _checkout_build_case() { # build-timestamp explicit-binary builds binary
+                local BINARY="$2" builds=0
+                command touch -t "$1" -- "$checkout_build"
+                build_from_source() { builds=$((builds + 1)); }
+                resolve_source_binary >/dev/null 2>&1
+                [ "$builds" = "$3" ] && [ "$BINARY" = "$4" ]
+            }
+            # Newer than, or exactly as old as, every source: reused as built.
+            _checkout_build_case 202101010000 '' 0 "$checkout_build" || exit 1
+            _checkout_build_case 202001010000 '' 0 "$checkout_build" || exit 1
+            # Older than a source (a later pull or edit): rebuilt, never reused.
+            _checkout_build_case 201901010000 '' 1 "$checkout_build" || exit 1
+            # An explicit --binary is the operator's exact choice.
+            _checkout_build_case 201901010000 "$explicit" 0 "$explicit" || exit 1
+            # A stale build without a toolchain stops instead of installing it.
+            command touch -t 201901010000 -- "$checkout_build"
+            BINARY=''
+            build_from_source() { die "cargo not found"; }
+            ! (resolve_source_binary) >/dev/null 2>&1
+        ); then
+            printf 'ok   checkout build is reused only while no source is newer; explicit --binary is exact\n'
+        else
+            printf 'FAIL stale checkout build selection\n'
+            failures=$((failures + 1))
+        fi
+
+        command rm -f -- "$build_tmp/Cargo.toml" "$build_tmp/Cargo.lock" \
+            "$build_tmp/doc/alighieri.conf" "$build_tmp/src/main.rs" \
+            "$checkout_build" "$explicit"
+        command rmdir -- "$build_tmp/doc" "$build_tmp/src" \
+            "$build_tmp/target/release" "$build_tmp/target" "$build_tmp"
+    }
+    _check_checkout_build_freshness
+    unset -f _check_checkout_build_freshness
+
+    _check_recovery_helper_staging() {
+        local stage_tmp
+        stage_tmp="$(mktemp -d)"
+        command mkdir -- "$stage_tmp/unsafe" "$stage_tmp/noexec" "$stage_tmp/exec" \
+            "$stage_tmp/unit.migration"
+        printf '%s\n' '#!/bin/sh' "echo $INSTALLER_FS_HELPER_PROTOCOL" \
+            >"$stage_tmp/companion"
+        printf '%s\n' '#!/bin/sh' 'echo some-other-protocol' \
+            >"$stage_tmp/other-companion"
+
+        if (
+            output=""
+            first=""
+            _stage_leftovers() {
+                command find "$stage_tmp/unsafe" "$stage_tmp/noexec" \
+                    "$stage_tmp/exec" -mindepth 1 2>/dev/null
+            }
+            INSTALLER_FS_HELPER_SOURCE="$stage_tmp/companion"
+            STAGED_FS_HELPER=""
+            STAGED_FS_HELPER_DIR=""
+            UNIT_FILE="$stage_tmp/unit"
+            installer_fs_recovery_stage_parents() {
+                printf '%s\n' "$stage_tmp/missing" "$stage_tmp/unsafe" \
+                    "$stage_tmp/noexec" "$stage_tmp/noexec" "$stage_tmp/exec"
+            }
+            require_safe_binary_directory() {
+                [ "$1" != "$stage_tmp/unsafe" ] || die "unsafe candidate"
+            }
+            # The self-test is unprivileged: keep the physical-directory half of
+            # the private-directory proof and stand in for the ownership half.
+            legacy_transaction_directory_is_safe() { [ -d "$1" ] && [ ! -L "$1" ]; }
+            staged_fs_helper_metadata() { printf '%s' '0 0 700'; }
+            # Model a noexec mount: the copy lands, but the kernel refuses to
+            # execute it (no execute permission yields the same status 126).
+            install_file_command() {
+                local source="${*: -2:1}" destination="${*: -1}"
+                command cp -- "$source" "$destination" || return 1
+                case "$destination" in
+                    "$stage_tmp/noexec/"*) command chmod 600 -- "$destination" ;;
+                    *) command chmod 700 -- "$destination" ;;
+                esac
+            }
+            acquire_lifecycle_lock() { :; }
+            resolve_installer_fs_helper_source() { :; }
+            recover_interrupted_legacy_unit_transaction() {
+                hardlink_utility_available || die "recovery ran without its companion"
+            }
+
+            # Missing, untrusted, and noexec candidates are skipped and left
+            # clean; the first directory that really runs the companion wins.
+            prepare_mutating_lifecycle_command >/dev/null 2>&1 || exit 1
+            case "$STAGED_FS_HELPER" in
+                "$stage_tmp/exec/.${INSTALLER_FS_HELPER_NAME}."*"/${INSTALLER_FS_HELPER_NAME}") ;;
+                *) exit 1 ;;
+            esac
+            [ "$(dirname -- "$STAGED_FS_HELPER")" = "$STAGED_FS_HELPER_DIR" ] || exit 1
+            [ "$(_stage_leftovers | grep -c .)" = 2 ] || exit 1
+            # A later request in the same run reuses the proven copy.
+            first="$STAGED_FS_HELPER"
+            stage_installer_fs_helper_for_recovery || exit 1
+            stage_installer_fs_helper "$stage_tmp/exec/alighieri" || exit 1
+            [ "$STAGED_FS_HELPER" = "$first" ] || exit 1
+            # Cleanup removes the copy and its private directory.
+            discard_staged_fs_helper
+            [ -z "$STAGED_FS_HELPER" ] && [ -z "$STAGED_FS_HELPER_DIR" ] &&
+                [ -z "$(_stage_leftovers)" ] || exit 1
+
+            # No candidate permits execution: fail before recovery, name each
+            # rejected directory and the reason, and leave nothing behind.
+            # Invoked indirectly by stage_installer_fs_helper_for_recovery.
+            # shellcheck disable=SC2317,SC2329
+            installer_fs_recovery_stage_parents() {
+                printf '%s\n' "$stage_tmp/missing" "$stage_tmp/unsafe" \
+                    "$stage_tmp/noexec"
+            }
+            recover_interrupted_legacy_unit_transaction() { exit 0; }
+            if output="$(prepare_mutating_lifecycle_command 2>&1)"; then exit 1; fi
+            case "$output" in
+                *"$stage_tmp/missing is missing; $stage_tmp/unsafe is not a physical root-controlled directory; $stage_tmp/noexec does not permit execution (noexec mount?). It needs"*) ;;
+                *) exit 1 ;;
+            esac
+            ! stage_installer_fs_helper_for_recovery || exit 1
+            [ -z "$STAGED_FS_HELPER" ] && [ -z "$STAGED_FS_HELPER_DIR" ] &&
+                [ -z "$(_stage_leftovers)" ] || exit 1
+
+            # A companion that runs but speaks another protocol is the wrong
+            # build everywhere: stop at the first directory that executed it.
+            INSTALLER_FS_HELPER_SOURCE="$stage_tmp/other-companion"
+            # shellcheck disable=SC2317,SC2329
+            installer_fs_recovery_stage_parents() {
+                printf '%s\n' "$stage_tmp/exec" "$stage_tmp/unreached"
+            }
+            ! stage_installer_fs_helper_for_recovery || exit 1
+            case "$STAGED_FS_HELPER_REJECTED" in
+                *"$stage_tmp/unreached"*) exit 1 ;;
+                "the companion ran from $stage_tmp/exec but did not report protocol $INSTALLER_FS_HELPER_PROTOCOL") ;;
+                *) exit 1 ;;
+            esac
+            [ -z "$STAGED_FS_HELPER" ] && [ -z "$STAGED_FS_HELPER_DIR" ] &&
+                [ -z "$(_stage_leftovers)" ]
+        ); then
+            printf 'ok   journal recovery stages its companion in the first root-controlled directory that can execute it\n'
+        else
+            printf 'FAIL journal recovery companion staging across noexec/untrusted directories\n'
+            failures=$((failures + 1))
+        fi
+
+        command rm -f -- "$stage_tmp/companion" "$stage_tmp/other-companion"
+        command rmdir -- "$stage_tmp/unsafe" "$stage_tmp/noexec" "$stage_tmp/exec" \
+            "$stage_tmp/unit.migration" "$stage_tmp"
+    }
+    _check_recovery_helper_staging
+    unset -f _check_recovery_helper_staging
+
     _check_userlist_bootstrap_guidance() {
         local guidance_tmp existing missing output
         guidance_tmp="$(mktemp -d)"
@@ -7497,6 +7979,7 @@ run_selftest() {
             case "${1:-}" in
                 daemon-reload) printf 'reload|' >>"$calls" ;;
                 restart) printf 'restart|' >>"$calls" ;;
+                is-active) printf 'active|' >>"$calls" ;;
                 *) return 1 ;;
             esac
         }
@@ -7556,7 +8039,9 @@ run_selftest() {
                 do_upgrade || return 1
                 got="$(<"$calls")"
                 expected='reload|helper|reload|exchange|validate|binary-witness|'
-                [ "$restart_mode" -eq 0 ] || expected="${expected}restart|"
+                # A requested restart is followed by the settle-window samples.
+                [ "$restart_mode" -eq 0 ] ||
+                    expected="${expected}restart|active|active|active|"
                 {
                     [ "$got" = "$expected" ] &&
                         [ "$(<"$unit")" = new-unit ] &&
@@ -7659,6 +8144,9 @@ ExecStart=$install_bin $config_file
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=5
+# Each relayed connection holds two sockets, so systemd's default soft limit of
+# 1024 descriptors cannot serve the default maxconnections of 1024.
+LimitNOFILE=$SERVICE_NOFILE_LIMIT:$SERVICE_NOFILE_HARD_LIMIT
 
 # Hardening. CAP_NET_BIND_SERVICE is granted (below) only when the config needs
 # a privileged port — an internal: port under 1024, or ACME, whose TLS-ALPN-01
@@ -7710,12 +8198,52 @@ reload_and_validate_installed_service() {
     fi
 }
 
+# Seam for the self-tests, which must not wait in real time.
+service_settle_delay() { command sleep 1; }
+
+# `systemctl restart` on a Type=simple unit returns as soon as the process has
+# been forked, so its success does not show that the server stayed up: a bind
+# failure or a config rejected only at runtime exits moments later. After such
+# an exit Restart=on-failure holds the unit in "activating (auto-restart)" for
+# RestartSec=5, longer than this three-second window, so sampling once per
+# second cannot miss a start-up crash between two checks.
+restart_and_verify_service() {
+    local remaining=3
+    systemctl restart "${SERVICE_NAME}.service" || return 1
+    while [ "$remaining" -gt 0 ]; do
+        service_settle_delay
+        systemctl is-active --quiet "${SERVICE_NAME}.service" || return 1
+        remaining=$((remaining - 1))
+    done
+}
+
+service_failure_hint() {
+    printf '%s' "inspect it with: systemctl status ${SERVICE_NAME}.service --no-pager; journalctl -u ${SERVICE_NAME}.service -n 50 --no-pager"
+}
+
+# A unit written before LimitNOFILE was added keeps the system's defaults, and
+# upgrade deliberately leaves a current-format unit untouched. The server raises
+# its own soft limit, so only a low hard limit (4096 before systemd 240) is a
+# problem; say so instead of leaving it in place silently.
+warn_low_descriptor_limit() {
+    local hard
+    # LimitNOFILE is the hard limit; the soft one is LimitNOFILESoft.
+    hard="$(systemctl show --property=LimitNOFILE --value \
+        -- "${SERVICE_NAME}.service" 2>/dev/null)" || return 0
+    case "$hard" in
+        '' | *[!0-9]* | ??????????*) return 0 ;; # unknown, "infinity", or huge
+    esac
+    [ "$hard" -lt "$SERVICE_NOFILE_LIMIT" ] || return 0
+    warn "the installed unit caps $SERVICE_NAME at $hard open files, about $((hard / 2)) concurrent relayed connections; newly generated units set LimitNOFILE=$SERVICE_NOFILE_LIMIT:$SERVICE_NOFILE_HARD_LIMIT. If that is too few, add the setting in a drop-in (systemctl edit $SERVICE_NAME) or regenerate the managed unit with: sudo $0 install"
+}
+
 activate_prevalidated_service() {
     if [ "$START_ON_INSTALL" -eq 1 ]; then
         systemctl enable "${SERVICE_NAME}.service"
         # restart, not just start, so re-running install applies an updated binary
         # or unit (start is a no-op when the service is already running).
-        systemctl restart "${SERVICE_NAME}.service"
+        restart_and_verify_service ||
+            die "Alighieri is installed, but ${SERVICE_NAME}.service did not stay running after it was started; $(service_failure_hint)"
         ok "Alighieri is installed and running."
     else
         ok "Alighieri is installed but was not enabled or started (--no-start)."
@@ -8098,7 +8626,8 @@ do_upgrade() {
     BINARY_COMMIT_IN_PROGRESS=0
 
     if [ "$RESTART_ON_UPGRADE" -eq 1 ]; then
-        systemctl restart "${SERVICE_NAME}.service"
+        restart_and_verify_service ||
+            die "the $SERVICE_NAME binary was upgraded, but ${SERVICE_NAME}.service did not stay running after the restart; $(service_failure_hint)"
         if [ -n "$UPGRADE_LEGACY_UNIT_KIND" ]; then
             ok "Upgraded $SERVICE_NAME, migrated its legacy systemd unit, and restarted it."
         else
@@ -8113,6 +8642,8 @@ do_upgrade() {
             warn "not restarted (--no-restart); apply with: systemctl restart $SERVICE_NAME"
         fi
     fi
+    # A migrated legacy unit was just regenerated with the current limit.
+    [ -n "$UPGRADE_LEGACY_UNIT_KIND" ] || warn_low_descriptor_limit
 }
 
 do_uninstall() {

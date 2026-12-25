@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Provision and install the Alighieri macOS public-TLS LaunchDaemon.
 #
 #   sudo ./scripts/macos-daemon.sh provision
@@ -10,6 +10,21 @@
 # the system binaries under /usr/bin. ALIGHIERI_* names are not read from the
 # environment; __selftest assigns in-process doubles directly.
 set -euo pipefail
+
+# sudo on macOS keeps the caller's PATH (the stock sudoers sets no secure_path),
+# and Homebrew prefixes on it are writable by an unprivileged admin account.
+# use_system_tools pins the tools that take privileged decisions, but grep, awk,
+# sed, mktemp, chown, chmod, rm and the rest are found through PATH. When this
+# really is root on macOS, resolve them from the system directories only. EUID
+# is maintained by bash and uname is called by absolute path, so the decision
+# itself does not depend on the inherited PATH. Unprivileged runs (CI staging
+# installs, __selftest) keep their PATH and their in-process doubles.
+SYSTEM_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+needs_system_path() { [[ "$1" == "0" && "$2" == "Darwin" ]]; }
+if needs_system_path "$EUID" "$(/usr/bin/uname -s 2>/dev/null || true)"; then
+  PATH="$SYSTEM_PATH"
+  export PATH
+fi
 
 ACCOUNT="_alighieri"
 DEFAULT_ROOT="/opt/alighieri"
@@ -27,6 +42,17 @@ PROVISION_LOCK_RETRIES=100
 INSTALL_LOCK_SLEEP=0.05
 PROVISION_LOCK_SLEEP=0.05
 INSTALL_LOCK_DEPTH=0
+LOCK_HOLDER_PID=""
+# launchctl bootout returns before launchd has finished removing the job. Poll
+# for up to BOOTOUT_WAIT_RETRIES * BOOTOUT_WAIT_SLEEP seconds (at least 45).
+# The daemon drains connections for shutdown.draintimeout (10 s by default) plus
+# up to 5 s of teardown, and launchd kills a job that takes longer than its exit
+# timeout (20 s by default), so this leaves room for either.
+BOOTOUT_WAIT_RETRIES=450
+BOOTOUT_WAIT_SLEEP=0.1
+# Set only by __selftest, in-process. Keeps every generated plist under the
+# fixture tree even where a test double reports uid 0 on macOS.
+SELFTEST_ACTIVE=0
 # In-process selftest hooks; production verbs clear these.
 INSTALL_FAIL_AFTER=""
 INSTALL_PAUSE_DIR=""
@@ -47,6 +73,7 @@ use_system_tools() {
   INSTALL_FAIL_AFTER=""
   INSTALL_PAUSE_DIR=""
   INSTALL_PAUSE_POINT=""
+  SELFTEST_ACTIVE=0
 }
 
 use_system_tools
@@ -81,19 +108,48 @@ backup_live_file() {
   return 1
 }
 
+# launchctl bootout returns once removal has been requested; launchd may still
+# be waiting for the process to exit. Until it is gone, replacing its files
+# races the running daemon and a bootstrap fails with "service already loaded"
+# or "Input/output error". Poll the job until launchd no longer knows it.
+# Prints the output of the final query; returns 1 if the job is still present
+# when the bounded wait ends.
+wait_for_job_unload() {
+  local out="" rc=0 n=0
+  while :; do
+    rc=0
+    out="$("$LAUNCHCTL_BIN" print "system/${PLIST_LABEL}" 2>&1)" || rc=$?
+    if (( rc != 0 )); then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    n=$((n + 1))
+    (( n < BOOTOUT_WAIT_RETRIES )) || return 1
+    sleep "$BOOTOUT_WAIT_SLEEP"
+  done
+}
+
+# Ask launchd to unload the job. Succeeds when the request was accepted, which
+# includes exit status 36 (EINPROGRESS, "Operation now in progress"): bootout
+# can report that for a job that is still draining connections. The unload goes
+# on in the background, so the caller must wait for it like after a success;
+# treating it as a failure would leave the service down once it completes.
+request_job_unload() {
+  local rc=0
+  "$LAUNCHCTL_BIN" bootout "system/${PLIST_LABEL}" || rc=$?
+  (( rc == 0 || rc == 36 ))
+}
+
 # Confirm the LaunchDaemon is not loaded before replacing files. A loaded job
 # whose bootout fails, or an unreadable job state, aborts without publication.
 unload_job_before_replace() {
   local out="" rc=0
   out="$("$LAUNCHCTL_BIN" print "system/${PLIST_LABEL}" 2>&1)" || rc=$?
   if (( rc == 0 )); then
-    "$LAUNCHCTL_BIN" bootout "system/${PLIST_LABEL}" \
+    request_job_unload \
       || fail "failed to unload ${PLIST_LABEL}; refusing to replace files"
-    rc=0
-    out="$("$LAUNCHCTL_BIN" print "system/${PLIST_LABEL}" 2>&1)" || rc=$?
-    if (( rc == 0 )); then
-      fail "${PLIST_LABEL} is still loaded after bootout; refusing to replace files"
-    fi
+    out="$(wait_for_job_unload)" \
+      || fail "${PLIST_LABEL} is still loaded after bootout; refusing to replace files"
     if ! printf '%s\n' "$out" | grep -Eq 'Could not find service|No such process'; then
       fail "failed to confirm ${PLIST_LABEL} is unloaded"
     fi
@@ -583,16 +639,86 @@ install_lock_dir() {
 # two callers can both "win". The owner file is created with noclobber
 # (O_CREAT|O_EXCL in the shell itself), so exactly one caller claims the lock.
 # A caller that created nothing, or lost the claim, leaves the directory alone.
+# The owner file records the PID of the shell that holds the lock ($2).
 try_install_lock() {
-  local dir="$1"
+  local dir="$1" holder="$2"
   mkdir "$dir" 2>/dev/null || return 1
-  ( set -o noclobber; printf '%s\n' "$$" >"${dir}/owner" ) 2>/dev/null
+  ( set -o noclobber; printf '%s\n' "$holder" >"${dir}/owner" ) 2>/dev/null
+}
+
+# PID of the shell process that is taking the lock, stored in LOCK_HOLDER_PID.
+# The lock is taken inside subshells, where $$ still names the top-level
+# script: that process can be killed while the subshell carries on with the
+# transaction, so $$ would make a live lock look abandoned. BASHPID does not
+# exist in the bash 3.2 that macOS ships, so ask a child for its parent: the
+# command substitution forks once and exec replaces that fork with sh, whose
+# parent is therefore this shell.
+set_lock_holder_pid() {
+  LOCK_HOLDER_PID="$(exec /bin/sh -c 'echo "$PPID"')"
+  [[ "$LOCK_HOLDER_PID" =~ ^[1-9][0-9]*$ ]] \
+    || fail "cannot determine the installer process id for the install lock"
+}
+
+# Print the PID recorded in a lock directory. Fails for a missing, unreadable,
+# or malformed owner file; such a lock is never treated as abandoned.
+read_lock_owner() {
+  local dir="$1" pid=""
+  [[ -f "${dir}/owner" && ! -L "${dir}/owner" ]] || return 1
+  { IFS= read -r pid <"${dir}/owner"; } 2>/dev/null || true
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+# True only when the recorded owner ($1) is positively gone. $2 is this
+# shell's PID: a lock we do not hold that names our own PID was left by an
+# earlier process whose PID has been reused for this one.
+lock_owner_is_gone() {
+  local pid="$1" self="$2"
+  [[ "$pid" != "$self" ]] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    return 1
+  fi
+  # kill -0 also fails for a live process of another user (EPERM), which an
+  # unprivileged staging install can meet. Only ps tells that apart from a
+  # missing process; without a working ps the owner is assumed alive.
+  command -v ps >/dev/null 2>&1 || return 1
+  ! ps -p "$pid" >/dev/null 2>&1
+}
+
+# Remove a lock whose owner process no longer exists, so a killed run does not
+# block every later one. Returns 0 only when the abandoned lock was removed.
+#
+# Two waiters must not both conclude "abandoned" and have the second remove the
+# lock the first has just retaken, so removal is serialised by a second
+# lock directory (same exclusive claim) and the owner is read again under it:
+# the owner file can only be created when absent, and only its owner or a
+# breaker removes it, so a PID seen dead under the breaker lock is still the
+# file being removed. A claimant racing the removal either finds the directory
+# and waits, or wins the exclusive owner file and makes the rmdir fail; in both
+# cases exactly one process holds the lock. If a breaker is itself killed
+# inside this short section, later runs stop with the manual-removal hint.
+break_stale_install_lock() {
+  local dir="$1" self="$2" breaker="${1}.break" owner="" again="" removed=1
+  owner="$(read_lock_owner "$dir")" || return 1
+  lock_owner_is_gone "$owner" "$self" || return 1
+  try_install_lock "$breaker" "$self" || return 1
+  again="$(read_lock_owner "$dir")" || again=""
+  if [[ "$again" == "$owner" ]] && lock_owner_is_gone "$again" "$self"; then
+    echo "macos-daemon: removing the install lock left by exited process ${owner} (${dir})" >&2
+    rm -f -- "${dir}/owner"
+    rmdir "$dir" 2>/dev/null || true
+    removed=0
+  fi
+  rm -f -- "${breaker}/owner"
+  rmdir "$breaker" 2>/dev/null || true
+  return "$removed"
 }
 
 # Shared lock for provision, install, and start. Nested callers in the same
-# process (install -> provision) increment depth instead of mkdir again.
+# process (install -> provision) increment depth instead of mkdir again. A
+# lock abandoned by a killed run is removed once, then claimed normally.
 acquire_install_lock() {
-  local dir n=0 max
+  local dir n=0 max stale_removed=0
   dir="$(install_lock_dir)"
   max="${INSTALL_LOCK_RETRIES:-${PROVISION_LOCK_RETRIES:-100}}"
   [[ -n "$dir" ]] || fail "install lock directory is unset"
@@ -600,10 +726,15 @@ acquire_install_lock() {
     INSTALL_LOCK_DEPTH=$((INSTALL_LOCK_DEPTH + 1))
     return 0
   fi
-  while ! try_install_lock "$dir"; do
+  set_lock_holder_pid
+  while ! try_install_lock "$dir" "$LOCK_HOLDER_PID"; do
+    if (( ! stale_removed )) && break_stale_install_lock "$dir" "$LOCK_HOLDER_PID"; then
+      stale_removed=1
+      continue
+    fi
     n=$((n + 1))
     if (( n >= max )); then
-      fail "another Alighieri install is in progress (${dir})"
+      fail "another Alighieri install is in progress (${dir}); if none is running, remove that directory and ${dir}.break"
     fi
     sleep "${INSTALL_LOCK_SLEEP:-${PROVISION_LOCK_SLEEP:-0.05}}"
   done
@@ -757,10 +888,28 @@ provision() {
   )
 }
 
+# Where install publishes the plist: the system LaunchDaemons directory for a
+# real root install on macOS, otherwise beside the staged tree. __selftest runs
+# install paths under a uid-0 test double and must never reach the live path.
+plist_destination() {
+  local root="$1"
+  if (( ! SELFTEST_ACTIVE )) && is_root && on_darwin; then
+    printf '%s\n' "$PLIST_PATH"
+    return 0
+  fi
+  printf '%s\n' "$root/${PLIST_LABEL}.plist"
+}
+
 xml_escape() {
   printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
 }
 
+# launchd starts jobs with a soft limit of 256 descriptors. Each relayed
+# connection holds two sockets, so the default maxconnections of 1024 needs
+# well over 2048; NumberOfFiles raises the limit before the daemon starts. Only
+# the soft limit is set: the server raises it further when maxconnections needs
+# it, and a hard limit here would stop it from doing so.
+# doc/macos-launchdaemon.plist is this template rendered for DEFAULT_ROOT.
 write_plist() {
   local root="$1" plist="$2"
   local binary_xml config_xml
@@ -788,6 +937,11 @@ write_plist() {
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>65536</integer>
+	</dict>
 </dict>
 </plist>
 EOF
@@ -856,10 +1010,7 @@ install_tree() {
     backup_conf=""
     backup_plist=""
     committed=0
-    plist_dest="$root/${PLIST_LABEL}.plist"
-    if is_root && on_darwin; then
-      plist_dest="$PLIST_PATH"
-    fi
+    plist_dest="$(plist_destination "$root")"
     plist_present_before=0
     if [[ -f "$plist_dest" ]]; then
       plist_present_before=1
@@ -1076,7 +1227,13 @@ start_daemon() {
     trap release_install_lock EXIT
     assert_no_incomplete_recovery
     require_daemon_identity
-    { "$LAUNCHCTL_BIN" bootout "system/${PLIST_LABEL}" || true; }
+    # A failed bootout normally means the job was not loaded; that is not an
+    # error here. After an accepted one, wait for launchd to finish removing
+    # the job, or the bootstrap below fails with "service already loaded".
+    if request_job_unload; then
+      wait_for_job_unload >/dev/null \
+        || fail "${PLIST_LABEL} is still loaded after bootout; not bootstrapping"
+    fi
     "$LAUNCHCTL_BIN" bootstrap system "$PLIST_PATH"
     trap - EXIT
     release_install_lock
@@ -1100,7 +1257,18 @@ selftest() {
   INSTALL_FAIL_AFTER=""
   INSTALL_PAUSE_DIR=""
   INSTALL_PAUSE_POINT=""
+  SELFTEST_ACTIVE=1
+  BOOTOUT_WAIT_SLEEP=0.01
   trap 'rm -rf "${ALIGHIERI_SELFTEST_TMP:-}"' EXIT
+
+  # Only a real root process on macOS gets the pinned system PATH.
+  needs_system_path 0 Darwin || fail "root on Darwin must use the system PATH"
+  if needs_system_path 501 Darwin || needs_system_path 0 Linux \
+    || needs_system_path 0 ""; then
+    fail "the system PATH must only be forced for root on Darwin"
+  fi
+  [[ "$SYSTEM_PATH" == "/usr/bin:/bin:/usr/sbin:/sbin" ]] \
+    || fail "the pinned system PATH changed"
   local db="$tmp/dscl"
   mkdir -p "$db/Users" "$db/Groups"
 
@@ -1259,8 +1427,24 @@ if [ ! -f "$state_file" ]; then
 fi
 state="$(tr -d '\r' < "$state_file")"
 cmd="$1"
+# "unloading N": bootout was accepted, but launchd still reports the job for
+# the next N queries, as it does while the process is exiting.
+case "$state" in
+  unloading\ *) unloading="${state#unloading }" ;;
+  *) unloading="" ;;
+esac
 case "$cmd" in
   print)
+    if [ -n "$unloading" ]; then
+      if [ "$unloading" -gt 0 ]; then
+        echo "unloading $((unloading - 1))" >"$state_file"
+        echo "state = running"
+        exit 0
+      fi
+      echo absent >"$state_file"
+      echo "Could not find service" >&2
+      exit 113
+    fi
     if [ "$state" = loaded ]; then
       echo "state = running"
       exit 0
@@ -1273,8 +1457,20 @@ case "$cmd" in
       echo "INJECTED bootout failure" >&2
       exit 1
     fi
+    if [ -n "$unloading" ]; then
+      echo "Boot-out failed: 36: Operation now in progress" >&2
+      exit 36
+    fi
     if [ "$state" = loaded ]; then
-      echo absent >"$state_file"
+      if [ -n "${ALIGHIERI_LAUNCHCTL_SLOW_BOOTOUT:-}" ]; then
+        echo "unloading ${ALIGHIERI_LAUNCHCTL_SLOW_BOOTOUT}" >"$state_file"
+        if [ -n "${ALIGHIERI_LAUNCHCTL_BOOTOUT_IN_PROGRESS:-}" ]; then
+          echo "Boot-out failed: 36: Operation now in progress" >&2
+          exit 36
+        fi
+      else
+        echo absent >"$state_file"
+      fi
       exit 0
     fi
     echo "Could not find service" >&2
@@ -1284,6 +1480,10 @@ case "$cmd" in
     if [ -n "${ALIGHIERI_LAUNCHCTL_FAIL_BOOTSTRAP:-}" ]; then
       echo "INJECTED bootstrap failure" >&2
       exit 1
+    fi
+    if [ -n "$unloading" ]; then
+      echo "Bootstrap failed: 5: Input/output error" >&2
+      exit 5
     fi
     echo loaded >"$state_file"
     exit 0
@@ -1704,6 +1904,94 @@ EOF
   [[ -d "$db/Users/_alighieri" ]] || fail "lock failure must not delete identity"
   rmdir "$INSTALL_LOCK_DIR"
 
+  # A lock whose recorded owner is a live process is held, however long ago
+  # it was taken: it must be neither granted nor removed.
+  mkdir "$INSTALL_LOCK_DIR"
+  printf '%s\n' "$$" >"$INSTALL_LOCK_DIR/owner"
+  INSTALL_LOCK_RETRIES=3
+  PROVISION_LOCK_RETRIES=3
+  expect_provision_failure "a lock owned by a live process must fail"
+  INSTALL_LOCK_RETRIES=100
+  PROVISION_LOCK_RETRIES=100
+  [[ "$(cat "$INSTALL_LOCK_DIR/owner")" == "$$" ]] \
+    || fail "a lock owned by a live process must keep its owner file"
+  [[ ! -e "$INSTALL_LOCK_DIR.break" ]] || fail "a live lock must not leave a breaker lock"
+  rm -f "$INSTALL_LOCK_DIR/owner"
+  rmdir "$INSTALL_LOCK_DIR"
+
+  # A killed run leaves its lock behind. Once the recorded owner process is
+  # gone, the next run removes the lock, takes it normally, and releases it.
+  local gone_pid
+  ( exit 0 ) &
+  gone_pid=$!
+  wait "$gone_pid" || true
+  if kill -0 "$gone_pid" 2>/dev/null; then
+    fail "selftest could not obtain the PID of an exited process"
+  fi
+  mkdir "$INSTALL_LOCK_DIR"
+  printf '%s\n' "$gone_pid" >"$INSTALL_LOCK_DIR/owner"
+  INSTALL_LOCK_RETRIES=3
+  PROVISION_LOCK_RETRIES=3
+  ( set -euo pipefail; provision ) 2>"$tmp/stale-lock.err" \
+    || fail "a lock left by an exited process must be recovered"
+  grep -Fq "left by exited process ${gone_pid}" "$tmp/stale-lock.err" \
+    || fail "stale lock recovery must say which lock it removed"
+  [[ ! -e "$INSTALL_LOCK_DIR" && ! -e "$INSTALL_LOCK_DIR.break" ]] \
+    || fail "stale lock recovery must release the lock and its breaker"
+
+  # The owner file names the shell that holds the lock, not the top-level
+  # script: that subshell outlives a killed parent and must keep its lock.
+  (
+    set -euo pipefail
+    acquire_install_lock
+    [[ "$(cat "$INSTALL_LOCK_DIR/owner")" == "$LOCK_HOLDER_PID" ]] || exit 1
+    [[ "$LOCK_HOLDER_PID" != "$$" ]] || exit 1
+    kill -0 "$LOCK_HOLDER_PID" || exit 1
+    release_install_lock
+  ) || fail "the lock owner must be the live shell that took the lock"
+  [[ ! -e "$INSTALL_LOCK_DIR" ]] || fail "released lock must be removed"
+
+  # Removal is serialised: while another process holds the breaker lock, a
+  # waiter must not remove the stale lock itself.
+  mkdir "$INSTALL_LOCK_DIR" "$INSTALL_LOCK_DIR.break"
+  printf '%s\n' "$gone_pid" >"$INSTALL_LOCK_DIR/owner"
+  printf '%s\n' "$$" >"$INSTALL_LOCK_DIR.break/owner"
+  expect_provision_failure "a stale lock must not be removed while a breaker is active"
+  [[ "$(cat "$INSTALL_LOCK_DIR/owner")" == "$gone_pid" ]] \
+    || fail "a waiter without the breaker lock must leave the stale lock alone"
+  [[ -f "$INSTALL_LOCK_DIR.break/owner" ]] \
+    || fail "a waiter must not remove another process's breaker lock"
+  rm -f "$INSTALL_LOCK_DIR.break/owner"
+  rmdir "$INSTALL_LOCK_DIR.break"
+
+  # Two runs meeting the same stale lock must both finish, one after the
+  # other, and leave no lock behind.
+  rm -f "$tmp/s1.ok" "$tmp/s2.ok"
+  INSTALL_LOCK_RETRIES=100
+  PROVISION_LOCK_RETRIES=100
+  ( set -euo pipefail; provision; : >"$tmp/s1.ok" ) 2>/dev/null &
+  local s1_pid=$!
+  ( set -euo pipefail; provision; : >"$tmp/s2.ok" ) 2>/dev/null &
+  local s2_pid=$!
+  wait "$s1_pid" || true
+  wait "$s2_pid" || true
+  [[ -f "$tmp/s1.ok" && -f "$tmp/s2.ok" ]] \
+    || fail "concurrent runs must both recover from one stale lock"
+  [[ ! -e "$INSTALL_LOCK_DIR" && ! -e "$INSTALL_LOCK_DIR.break" ]] \
+    || fail "concurrent stale lock recovery must leave no lock behind"
+
+  # An owner file that does not hold a PID proves nothing: keep the lock.
+  mkdir "$INSTALL_LOCK_DIR"
+  printf '%s\n' "not-a-pid" >"$INSTALL_LOCK_DIR/owner"
+  INSTALL_LOCK_RETRIES=3
+  PROVISION_LOCK_RETRIES=3
+  expect_provision_failure "a lock with a malformed owner must fail"
+  INSTALL_LOCK_RETRIES=100
+  PROVISION_LOCK_RETRIES=100
+  [[ -f "$INSTALL_LOCK_DIR/owner" ]] || fail "a malformed owner file must be left alone"
+  rm -f "$INSTALL_LOCK_DIR/owner"
+  rmdir "$INSTALL_LOCK_DIR"
+
   # A mkdir that reports success for an existing directory (uutils coreutils
   # does this when it loses a creation race) must not grant a held lock.
   mkdir "$INSTALL_LOCK_DIR"
@@ -1861,6 +2149,42 @@ EOF
     || fail "generated plist missing Umask 63 (077 octal)"
   grep -Fq "${root}/bin/alighieri" "$root/${PLIST_LABEL}.plist" \
     || fail "generated plist missing staged binary path"
+  # launchd's default of 256 descriptors is below what the default
+  # maxconnections needs; the generated plist must raise the soft limit and
+  # must not lower the hard one, which the server may need to go beyond.
+  [[ "$(awk '
+    /<key>SoftResourceLimits<\/key>/ { in_limits = 1; next }
+    in_limits && /<key>NumberOfFiles<\/key>/ {
+      getline
+      gsub(/.*<integer>|<\/integer>.*/, "")
+      print
+      exit
+    }
+    in_limits && /<\/dict>/ { exit }
+  ' "$root/${PLIST_LABEL}.plist")" == "65536" ]] \
+    || fail "generated plist missing SoftResourceLimits NumberOfFiles 65536"
+  if grep -Fq HardResourceLimits "$root/${PLIST_LABEL}.plist"; then
+    fail "generated plist must not cap the hard descriptor limit"
+  fi
+  # The documented example is the generated plist for the default root.
+  local doc_plist
+  doc_plist="$(dirname "$SCRIPT_PATH")/../doc/macos-launchdaemon.plist"
+  if [[ -f "$doc_plist" ]]; then
+    write_plist "$DEFAULT_ROOT" "$tmp/default-root.plist"
+    cmp -s "$tmp/default-root.plist" "$doc_plist" \
+      || fail "doc/macos-launchdaemon.plist differs from the generated plist"
+  fi
+  # A uid-0 double on macOS must not redirect the selftest to the live path.
+  (
+    ID_BIN="$tmp/id-root.sh"
+    on_darwin() { return 0; }
+    [[ "$(plist_destination "$root")" == "$root/${PLIST_LABEL}.plist" ]] || exit 1
+    SELFTEST_ACTIVE=0
+    [[ "$(plist_destination "$root")" == "$PLIST_PATH" ]] || exit 1
+    ID_BIN=/usr/bin/id
+    on_darwin() { return 1; }
+    [[ "$(plist_destination "$root")" == "$root/${PLIST_LABEL}.plist" ]]
+  ) || fail "plist destination must be the live path only for a real root install on macOS"
   grep -Fq '# gen-old' "$root/bin/alighieri" \
     || fail "installed binary is not the old generation"
   if grep -Fq bootstrap "$ALIGHIERI_LAUNCHCTL_LOG"; then
@@ -2276,6 +2600,78 @@ EOF
   grep -Fq "bootstrap system ${PLIST_PATH}" "$ALIGHIERI_LAUNCHCTL_LOG" \
     || fail "start must bootstrap after ignored bootout"
 
+  # bootout only requests removal; launchd keeps reporting the job while the
+  # process exits, and a bootstrap in that window fails. Both paths must poll
+  # until the job is gone before they continue.
+  launchctl_verbs() {
+    awk '{ printf "%s ", $1 }' "$ALIGHIERI_LAUNCHCTL_LOG"
+  }
+  ALIGHIERI_LAUNCHCTL_SLOW_BOOTOUT=3
+  export ALIGHIERI_LAUNCHCTL_SLOW_BOOTOUT
+  mark_job_loaded
+  : >"$ALIGHIERI_LAUNCHCTL_LOG"
+  start_daemon
+  [[ "$(launchctl_verbs)" == "bootout print print print print bootstrap " ]] \
+    || fail "start must poll until the job is gone: $(launchctl_verbs)"
+  [[ "$(tr -d '\r' <"$ALIGHIERI_LAUNCHCTL_STATE_FILE")" == "loaded" ]] \
+    || fail "start after a slow bootout must leave the job loaded"
+
+  : >"$ALIGHIERI_LAUNCHCTL_LOG"
+  install_tree "$root" "$tmp/dummy-bin" "$tmp/dummy.conf" 1
+  [[ "$(launchctl_verbs)" == "print bootout print print print print bootstrap " ]] \
+    || fail "install must poll until the job is gone: $(launchctl_verbs)"
+
+  # bootout itself may answer 36 (EINPROGRESS) for a job that is still exiting.
+  # The unload was accepted, so both paths must wait and carry on all the same.
+  ALIGHIERI_LAUNCHCTL_BOOTOUT_IN_PROGRESS=1
+  export ALIGHIERI_LAUNCHCTL_BOOTOUT_IN_PROGRESS
+  mark_job_loaded
+  : >"$ALIGHIERI_LAUNCHCTL_LOG"
+  start_daemon 2>/dev/null
+  [[ "$(launchctl_verbs)" == "bootout print print print print bootstrap " ]] \
+    || fail "start must wait out a bootout in progress: $(launchctl_verbs)"
+  : >"$ALIGHIERI_LAUNCHCTL_LOG"
+  install_tree "$root" "$tmp/dummy-bin" "$tmp/dummy.conf" 1 2>/dev/null
+  [[ "$(launchctl_verbs)" == "print bootout print print print print bootstrap " ]] \
+    || fail "install must wait out a bootout in progress: $(launchctl_verbs)"
+  unset ALIGHIERI_LAUNCHCTL_BOOTOUT_IN_PROGRESS
+
+  # A job that outlives the bounded wait stops both paths before they touch
+  # the live files or bootstrap.
+  local slow_bin_hash slow_conf_hash slow_plist_hash slow_status=0
+  slow_bin_hash="$(cksum <"$root/bin/alighieri")"
+  slow_conf_hash="$(cksum <"$root/alighieri.conf")"
+  slow_plist_hash="$(cksum <"$root/${PLIST_LABEL}.plist")"
+  ALIGHIERI_LAUNCHCTL_SLOW_BOOTOUT=50
+  BOOTOUT_WAIT_RETRIES=3
+  mark_job_loaded
+  : >"$ALIGHIERI_LAUNCHCTL_LOG"
+  set +e
+  ( set -euo pipefail; start_daemon ) 2>/dev/null
+  slow_status=$?
+  set -e
+  [[ "$slow_status" -ne 0 ]] \
+    || fail "start must fail when the job is still loaded after the bounded wait"
+  [[ "$(launchctl_verbs)" == "bootout print print print " ]] \
+    || fail "start must stop after the bounded wait: $(launchctl_verbs)"
+  mark_job_loaded
+  : >"$ALIGHIERI_LAUNCHCTL_LOG"
+  set +e
+  ( set -euo pipefail; install_tree "$root" "$tmp/fake-bin" "$tmp/fake.conf" 1 ) 2>/dev/null
+  slow_status=$?
+  set -e
+  [[ "$slow_status" -ne 0 ]] \
+    || fail "install must fail when the job is still loaded after the bounded wait"
+  [[ "$(launchctl_verbs)" == "print bootout print print print " ]] \
+    || fail "install must stop after the bounded wait: $(launchctl_verbs)"
+  [[ "$(cksum <"$root/bin/alighieri")" == "$slow_bin_hash" \
+    && "$(cksum <"$root/alighieri.conf")" == "$slow_conf_hash" \
+    && "$(cksum <"$root/${PLIST_LABEL}.plist")" == "$slow_plist_hash" ]] \
+    || fail "a job that never unloads must leave the live files unchanged"
+  BOOTOUT_WAIT_RETRIES=100
+  unset ALIGHIERI_LAUNCHCTL_SLOW_BOOTOUT
+  echo absent >"$ALIGHIERI_LAUNCHCTL_STATE_FILE"
+
   # AND/OR grouping: ignored xattr must not hide a later failure.
   if bash -c 'false && { true || true; } && true'; then
     fail "false && grouped-or must fail"
@@ -2365,6 +2761,16 @@ case "$cmd" in
     use_system_tools
     start_daemon
     ;;
-  __selftest) selftest ;;
+  __selftest)
+    # The fixtures replace Directory Service and launchctl in-process, but the
+    # last cases re-run this script's production verbs as child processes with
+    # the real system tools. As root those act on the live system (on macOS:
+    # the account, the lock under /var/run, the LaunchDaemon plist and job),
+    # so refuse outright. EUID is maintained by bash, not read from the
+    # environment or from the id double.
+    (( EUID != 0 )) \
+      || fail "__selftest must not run as root: it would act on the live system"
+    selftest
+    ;;
   *) usage ;;
 esac

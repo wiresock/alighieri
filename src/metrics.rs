@@ -517,6 +517,13 @@ async fn read_request_headers(stream: &mut TcpStream) -> io::Result<()> {
             return Ok(());
         }
         bytes.push(byte[0]);
+        // The request line's own terminator was consumed with that line, so a
+        // request with no header fields ends with a bare empty line right
+        // here. Without this case such a request never matched the terminator
+        // below and waited out the timeout unanswered.
+        if bytes == b"\r\n" || bytes == b"\n" {
+            return Ok(());
+        }
         if bytes.ends_with(b"\r\n\r\n") || bytes.ends_with(b"\n\n") {
             return Ok(());
         }
@@ -703,6 +710,34 @@ mod tests {
 
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("alighieri_connections_accepted_total 1\n"));
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_answers_a_request_without_header_fields() {
+        // A bare HTTP/1.0-style request has no header lines, only the empty
+        // line. The client keeps its side open, so the server must recognise
+        // the end of the request itself rather than wait for more.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve_metrics(listener, Metrics::new()));
+
+        for request in ["GET /metrics HTTP/1.0\r\n\r\n", "GET /metrics HTTP/1.0\n\n"] {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                stream.read_to_string(&mut response),
+            )
+            .await
+            .expect("a header-less request must be answered promptly")
+            .unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "{request:?}: {response}"
+            );
+        }
+        task.abort();
     }
 
     #[tokio::test]

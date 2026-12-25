@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tracing::{debug, info, warn};
 
-use crate::abuse::AbuseControls;
+use crate::abuse::{AbuseControls, WorkerPool};
 use crate::acl::{ClientContext, Scope, SocksContext, Verdict};
 use crate::auth::{AuthOutcome, CommandAuth, UserDb};
 use crate::client_stream::ClientStream;
@@ -29,6 +29,7 @@ use crate::net::PortRange;
 use crate::relay;
 use crate::socks5::{self, Command, Method, Reply, Request, TargetAddr};
 use crate::throttle::{Throttle, TokenBucket};
+use crate::util::LogSafe;
 
 /// A single client connection together with the shared server state it needs.
 pub struct Connection {
@@ -155,6 +156,47 @@ impl Connection {
                 socks5::read_userpass(&mut self.stream),
             )
             .await?;
+            // Reserve this check against the auth-failure limit before spending
+            // any work on it. The limit is also checked at admission, but that
+            // alone lets a client that opened many connections up front have one
+            // guess evaluated on each of them. A client with too many checks
+            // already in flight waits here for one to settle.
+            let wait_deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
+            let attempt = match tokio::time::timeout_at(
+                wait_deadline,
+                self.abuse.begin_auth_attempt(self.peer.ip()),
+            )
+            .await
+            {
+                Ok(Ok(attempt)) => attempt,
+                Ok(Err(reason)) => {
+                    socks5::write_userpass_status(&mut self.stream, false).await?;
+                    self.metrics.rate_limited();
+                    warn!(peer = %self.peer, reason = reason.as_str(), "authentication attempt rejected by rate limit");
+                    return Err(Error::AuthFailed);
+                }
+                Err(_) => {
+                    // Never evaluated, so not an authentication failure.
+                    socks5::write_userpass_status(&mut self.stream, false).await?;
+                    debug!(peer = %self.peer, "timed out waiting behind this client's other authentication attempts");
+                    return Err(Error::Timeout);
+                }
+            };
+            // Recently verified credentials need no worker, so they do not wait
+            // behind this client's other checks: users sharing one address must
+            // not be held up by each other's slow or bogus logins.
+            let cache_ttl = self.config.auth_cache_ttl;
+            let (cached, pool) = match &self.command_auth {
+                Some(cmd) => (
+                    cmd.is_cached(&creds.username, &creds.password, cache_ttl),
+                    WorkerPool::Command,
+                ),
+                None => (
+                    self.users
+                        .is_cached(&creds.username, &creds.password, cache_ttl),
+                    WorkerPool::Password,
+                ),
+            };
             // Verify against the external command hook when configured, otherwise
             // the userlist; both cache successful verifications. Each owns the
             // single deadline for its path: CommandAuth bounds its whole operation
@@ -162,46 +204,61 @@ impl Connection {
             // the handshake timeout, killing and reaping any overrun child out of
             // band, while the userlist path has no internal deadline and is
             // bounded here.
-            let outcome = match &self.command_auth {
-                Some(cmd) => {
-                    cmd.verify_async(
-                        &creds.username,
-                        &creds.password,
-                        self.config.auth_cache_ttl,
-                        self.config.handshake_timeout,
-                    )
-                    .await
-                }
-                None => {
-                    let verify = self.users.verify_async(
-                        &creds.username,
-                        &creds.password,
-                        self.config.auth_cache_ttl,
-                    );
-                    match tokio::time::timeout(self.config.handshake_timeout, verify).await {
-                        Ok(true) => AuthOutcome::Allowed,
-                        Ok(false) => AuthOutcome::Denied,
-                        Err(_) => AuthOutcome::TimedOut,
+            let outcome = if cached {
+                AuthOutcome::Allowed
+            } else if let Ok(worker) =
+                tokio::time::timeout_at(wait_deadline, attempt.worker_permit(pool)).await
+            {
+                match &self.command_auth {
+                    Some(cmd) => {
+                        cmd.verify_async_holding(
+                            &creds.username,
+                            &creds.password,
+                            cache_ttl,
+                            self.config.handshake_timeout,
+                            worker,
+                        )
+                        .await
+                    }
+                    None => {
+                        let verify = self.users.verify_async_holding(
+                            &creds.username,
+                            &creds.password,
+                            cache_ttl,
+                            worker,
+                        );
+                        match tokio::time::timeout(self.config.handshake_timeout, verify).await {
+                            Ok(true) => AuthOutcome::Allowed,
+                            Ok(false) => AuthOutcome::Denied,
+                            Err(_) => AuthOutcome::TimedOut,
+                        }
                     }
                 }
+            } else {
+                // No worker came free in time. The cache was consulted, which
+                // was a guess at the password, so this counts as a failure like
+                // any other timeout; leaving it out would make such guesses
+                // free of the auth-failure limit.
+                AuthOutcome::TimedOut
             };
             match outcome {
                 AuthOutcome::Allowed => {
+                    attempt.succeeded();
                     socks5::write_userpass_status(&mut self.stream, true).await?;
-                    debug!(peer = %self.peer, user = %creds.username, "authenticated");
+                    debug!(peer = %self.peer, user = %LogSafe(&creds.username), "authenticated");
                 }
                 AuthOutcome::Denied => {
+                    attempt.failed();
                     socks5::write_userpass_status(&mut self.stream, false).await?;
                     self.metrics.auth_failed();
-                    self.record_auth_failure();
-                    warn!(peer = %self.peer, user = %creds.username, "authentication failed");
+                    warn!(peer = %self.peer, user = %LogSafe(&creds.username), "authentication failed");
                     return Err(Error::AuthFailed);
                 }
                 AuthOutcome::TimedOut => {
+                    attempt.failed();
                     socks5::write_userpass_status(&mut self.stream, false).await?;
                     self.metrics.auth_failed();
-                    self.record_auth_failure();
-                    warn!(peer = %self.peer, user = %creds.username, "authentication timed out");
+                    warn!(peer = %self.peer, user = %LogSafe(&creds.username), "authentication timed out");
                     return Err(Error::Timeout);
                 }
             }
@@ -216,10 +273,13 @@ impl Connection {
         {
             Ok(request) => request,
             Err(e) => {
-                // An unknown ATYP is a request-level rejection (RFC 1928 §6),
-                // before any egress is selected. Preserve the existing silent
-                // close for other malformed, incomplete or timed-out input.
-                if matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::Unsupported) {
+                // An unknown ATYP or command is a request-level rejection
+                // (RFC 1928 §6), before any egress is selected. Preserve the
+                // existing silent close for other malformed, incomplete or
+                // timed-out input.
+                if matches!(&e, Error::CommandNotSupported)
+                    || matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::Unsupported)
+                {
                     socks5::write_reply(&mut self.stream, e.to_reply(), socks5::unspecified_v4())
                         .await?;
                 }
@@ -254,6 +314,43 @@ impl Connection {
         request: Request,
         method: crate::config::AuthKind,
     ) -> Result<()> {
+        // Refuse before resolving when no rule could allow this request
+        // whatever its name resolves to. Otherwise a client that may not
+        // connect anywhere could still make the proxy (or, with RDP egress,
+        // the remote agent) look names up, and tell from the reply code which
+        // of them exist.
+        if let TargetAddr::Domain(host, port) = &request.dest {
+            if let Some(decision) = self.config.rules.connect_to_host_denied(
+                self.peer.ip().to_canonical(),
+                self.peer.port(),
+                method,
+                host,
+                *port,
+            ) {
+                self.metrics.rule_hit(
+                    Scope::Socks,
+                    decision.verdict,
+                    decision.source_line,
+                    decision.rule_name.clone(),
+                );
+                self.metrics.socks_request_denied();
+                socks5::write_reply(
+                    &mut self.stream,
+                    Reply::ConnectionNotAllowed,
+                    socks5::unspecified_v4(),
+                )
+                .await?;
+                info!(
+                    peer = %self.peer,
+                    dest = %request.dest,
+                    rule_line = ?decision.source_line,
+                    rule_name = decision.rule_name.as_deref().unwrap_or(""),
+                    "connect denied by socks rules before resolution"
+                );
+                return Err(Error::AccessDenied);
+            }
+        }
+
         if self.config.egress == Egress::Rdp {
             #[cfg(all(windows, feature = "rdp"))]
             return self.handle_connect_rdp(request, method).await;
@@ -479,9 +576,13 @@ impl Connection {
                 continue;
             }
 
+            // Like direct egress, `dns.tryall` moves on after any failure,
+            // each attempt under its own connect timeout. A candidate that
+            // timed out locally leaves its resolved stream cancelled, so
+            // `open_candidate` dials the remaining ones on fresh streams.
             let opened = match resolution.as_mut() {
                 Some(resolved) => resolved
-                    .open(target, self.config.connect_timeout)
+                    .open_candidate(target, self.config.connect_timeout)
                     .await
                     .map_err(crate::rdp::mux::MuxError::into_io),
                 None => connector.open_ip(target, self.config.connect_timeout).await,
@@ -494,10 +595,7 @@ impl Connection {
                 Err(error) => {
                     warn!(peer = %self.peer, dest = %target, error = %error, "RDP remote connect failed");
                     last_error = Some(error);
-                    let can_retry = resolution
-                        .as_ref()
-                        .is_none_or(crate::rdp::mux::ResolvedTarget::can_retry);
-                    if !self.config.dns.try_all || !can_retry {
+                    if !self.config.dns.try_all {
                         break;
                     }
                 }
@@ -557,7 +655,7 @@ impl Connection {
         }
 
         let closed = remote.closed();
-        let result = relay::relay_generic_until(
+        let end = relay::relay_generic_until_counted(
             &mut self.stream,
             &mut remote,
             self.config.io_timeout,
@@ -565,11 +663,13 @@ impl Connection {
             closed,
         )
         .await;
-        if result.is_err() {
+        if end.result.is_err() {
             remote.set_close_reason(crate::rdp::protocol::CloseReason::Io);
         }
-        let (up, down) = result?;
+        // Count the bytes even when the relay failed: they were forwarded.
+        let (up, down) = (end.up, end.down);
         self.metrics.tcp_relay_closed(up, down);
+        end.result?;
         debug!(peer = %self.peer, dest = %target, up, down, "RDP connect closed");
         Ok(())
     }
@@ -595,23 +695,30 @@ impl Connection {
             rule: RuleInfo::from_decision(&decision),
             tags: TagSet::new(),
         };
+        // How many plugins had `on_flow` started, so `on_flow_end` reaches
+        // exactly those (a deny or timeout stops the chain part-way).
+        let mut consulted = 0;
         let flow_decision = match tokio::time::timeout(
             self.config.handshake_timeout,
-            self.plugins.on_flow(&mut ctx),
+            self.plugins.on_flow_counted(&mut ctx, &mut consulted),
         )
         .await
         {
             Ok(decision) => decision,
             Err(_) => {
                 remote.set_close_reason(crate::rdp::protocol::CloseReason::Cancelled);
-                self.plugins.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+                self.plugins
+                    .on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+                    .await;
                 return Ok(());
             }
         };
         if let FlowDecision::Deny(reason) = flow_decision {
             remote.set_close_reason(crate::rdp::protocol::CloseReason::Cancelled);
             info!(peer = %self.peer, dest = %target, reason, "RDP flow denied by plugin");
-            self.plugins.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+            self.plugins
+                .on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+                .await;
             return Ok(());
         }
         // The current plugin SDK transfers relay ownership when `intercept`
@@ -620,7 +727,7 @@ impl Connection {
         // interceptors merely to detect their presence. Control-plane flow hooks
         // remain supported here; data-plane interception is an explicit MVP gap.
         let closed = remote.closed();
-        let result = relay::relay_generic_until(
+        let end = relay::relay_generic_until_counted(
             &mut self.stream,
             &mut remote,
             self.config.io_timeout,
@@ -628,15 +735,17 @@ impl Connection {
             closed,
         )
         .await;
-        if result.is_err() {
+        if end.result.is_err() {
             remote.set_close_reason(crate::rdp::protocol::CloseReason::Io);
         }
-        let (up, down) = result.as_ref().ok().copied().unwrap_or((0, 0));
+        // Report and count the bytes even when the relay failed: they were
+        // forwarded.
+        let (up, down) = (end.up, end.down);
         self.plugins
             .on_flow_end(&ctx, &FlowStats::new(up, down))
             .await;
-        result?;
         self.metrics.tcp_relay_closed(up, down);
+        end.result?;
         Ok(())
     }
 
@@ -665,10 +774,12 @@ impl Connection {
                 .await;
         }
 
-        let (up, down) =
-            relay::relay_tcp(self.stream, remote, self.config.io_timeout, throttle).await?;
-        self.metrics.tcp_relay_closed(up, down);
-        debug!(peer = %self.peer, dest = %target, up, down, "connect closed");
+        let end = relay::relay_tcp(self.stream, remote, self.config.io_timeout, throttle).await;
+        // Count the bytes even when the relay failed (a reset after a transfer
+        // is common): they were forwarded.
+        self.metrics.tcp_relay_closed(end.up, end.down);
+        end.result?;
+        debug!(peer = %self.peer, dest = %target, up = end.up, down = end.down, "connect closed");
         Ok(())
     }
 
@@ -703,28 +814,40 @@ impl Connection {
         // A deny or timeout is still an end-of-flow: earlier plugins ran `on_flow`
         // and returned `Continue` (allocating per-flow state), so `on_flow_end` must
         // still fire to pair with them.
+        //
+        // `consulted` counts the plugins whose `on_flow` was started, so that
+        // `on_flow_end` reaches exactly those: plugins after a deny (or after the
+        // one that timed out) never saw this flow begin.
+        let mut consulted = 0;
         let flow_decision = match tokio::time::timeout(
             self.config.handshake_timeout,
-            self.plugins.on_flow(&mut ctx),
+            self.plugins.on_flow_counted(&mut ctx, &mut consulted),
         )
         .await
         {
             Ok(flow_decision) => flow_decision,
             Err(_) => {
                 info!(peer = %self.peer, dest = %target, "on_flow timed out; closing");
-                self.plugins.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+                self.plugins
+                    .on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+                    .await;
                 return Ok(());
             }
         };
         if let FlowDecision::Deny(reason) = flow_decision {
             info!(peer = %self.peer, dest = %target, reason, "flow denied by plugin");
-            self.plugins.on_flow_end(&ctx, &FlowStats::new(0, 0)).await;
+            self.plugins
+                .on_flow_end_for(&ctx, &FlowStats::new(0, 0), consulted)
+                .await;
             return Ok(());
         }
 
         // Data plane. The first plugin to claim the flow owns the relay; otherwise
         // the opaque relay runs.
-        let result = match self.plugins.intercept(&ctx) {
+        // An interceptor reports its byte counts only on success; the opaque
+        // relay reports them on every path, so a relay that fails after moving
+        // data is still counted.
+        let (up, down, result) = match self.plugins.intercept(&ctx) {
             Some(interceptor) => {
                 let args = StreamArgs::from_engine(
                     self.stream,
@@ -733,23 +856,26 @@ impl Connection {
                     self.config.io_timeout,
                     throttle,
                 );
-                interceptor
-                    .run(args)
-                    .await
-                    .map(|s| (s.to_target, s.to_client))
+                match interceptor.run(args).await {
+                    Ok(stats) => (stats.to_target, stats.to_client, Ok(())),
+                    Err(error) => (0, 0, Err(error)),
+                }
             }
-            None => relay::relay_tcp(self.stream, remote, self.config.io_timeout, throttle).await,
+            None => {
+                let end =
+                    relay::relay_tcp(self.stream, remote, self.config.io_timeout, throttle).await;
+                (end.up, end.down, end.result)
+            }
         };
 
         // `on_flow_end` pairs with `on_flow`: fire it whenever `on_flow` ran, even if
         // the relay/interceptor errored (a MITM interceptor makes an error the common
         // case), so a plugin's per-flow state is always torn down.
-        let (up, down) = result.as_ref().ok().copied().unwrap_or((0, 0));
         self.plugins
             .on_flow_end(&ctx, &FlowStats::new(up, down))
             .await;
-        result?;
         self.metrics.tcp_relay_closed(up, down);
+        result?;
         debug!(peer = %self.peer, dest = %target, up, down, "connect closed");
         Ok(())
     }
@@ -1378,6 +1504,10 @@ async fn connect_remote(
     // from low latency than from Nagle coalescing on either leg.
     if let Err(e) = stream.set_nodelay(true) {
         debug!(target = %target, error = %e, "failed to set TCP_NODELAY on outbound socket");
+    }
+    // Likewise detect a destination that vanished without closing.
+    if let Err(e) = crate::util::enable_tcp_keepalive(&stream) {
+        debug!(target = %target, error = %e, "failed to enable TCP keepalive on outbound socket");
     }
     Ok(stream)
 }

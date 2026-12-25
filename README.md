@@ -190,13 +190,27 @@ alighieri config wizard --output proxy.conf   # choose the output path
 alighieri config wizard --import proxy.conf   # load an existing file to edit
 ```
 
-The wizard starts a one-shot HTTP server, prints a URL containing a one-time
-token, and exits as soon as one configuration is saved. It is configuration
-*generation*, not remote administration:
+The wizard starts a one-shot HTTP server, prints a URL containing a secret
+per-run token, and exits as soon as one configuration is saved. The token is
+not single-use: it is accepted on every request until the wizard exits, so
+anyone who sees the URL while the wizard is running can use it. Treat the URL
+like a password, and stop the wizard (Ctrl+C) if you decide not to save. It is
+configuration *generation*, not remote administration:
 
 - it binds to loopback only (override the port with `--listen 127.0.0.1:PORT`,
   which is still validated to stay on a loopback address);
 - the URL carries a random per-run token, and requests without it are refused;
+- it only answers requests addressed to `localhost` or a loopback IP address
+  (or the address it was told to listen on) and refuses form submissions that
+  a browser attributes to another site, so a web page cannot reach it through
+  DNS rebinding or a cross-site request;
+- it saves once: after a successful save every further request is refused and
+  the process exits;
+- it replaces an existing file only when that file is the path the wizard was
+  started for, is recognisably an Alighieri configuration, or is empty; it
+  refuses to overwrite anything else and asks for another path. The replaced
+  file, unless empty, is kept as `<name>.bak`, which replaces any earlier
+  `<name>.bak`;
 - it never exposes runtime control, credential browsing, or service management.
 
 Three built-in templates seed the form:
@@ -286,7 +300,9 @@ Keep SSH open and open the printed tokenized
 `http://127.0.0.1:8080/?token=...` URL in the local browser. The tunnel maps
 local port 8080 to the VPS loopback listener, so do **not** open TCP 8080 in the
 VPS firewall and do not bind the wizard publicly. If 8080 is occupied, choose
-another port in both commands. Do not post or share the tokenized URL.
+another port in both commands (if the local and remote ports differ, open the
+printed URL with the local port in place of the remote one). Do not post or
+share the tokenized URL.
 
 After the wizard writes the service configuration, create the first user and
 make the resulting file service-readable before running the normal installer.
@@ -480,18 +496,18 @@ socks pass "allow-default" {
 | `egress`           | `direct`        | Outbound transport: `direct`, or optional Windows `rdp` for TCP CONNECT (restart-only) |
 | `external`         | `0.0.0.0`       | Source address for direct outbound connections; RDP mode requires an unspecified address |
 | `proxyprotocol`    | —               | Trusted upstream CIDR(s) allowed to send a PROXY protocol (v1/v2) header; the real client address then drives rules/limits/logs. Unset disables it |
-| `socksmethod`      | `none`          | Offered auth methods (`none`, `username`)            |
+| `socksmethod`      | `none`          | Offered auth methods (`none`, `username`). Dante's `clientmethod` is used only when `socksmethod` is absent; a `clientmethod` that requires credentials next to a `socksmethod` that allows `none` is an error |
 | `userlist`         | —               | Path to `username:password-or-hash` file             |
 | `auth.command`     | —               | External verifier program; runs per credential (username/password on stdin, exit 0 = allow) instead of the userlist |
 | `auth.cachettl`    | `300`           | Reuse successful credential checks for this many seconds (`0` disables) |
 | `connecttimeout`   | `30`            | Seconds to wait for outbound connects                |
 | `handshaketimeout` | `10`            | Seconds to wait for SOCKS greeting/auth/request      |
-| `iotimeout`        | `0` (disabled)  | Idle timeout for established TCP relays (seconds)    |
+| `iotimeout`        | `0` (disabled)  | Idle timeout for established TCP relays (seconds). TCP keepalive is always on, so a peer that vanished is still detected when this is `0` |
 | `udptimeout`       | `60`            | Idle timeout for UDP associations (seconds)          |
 | `udp.portrange`    | —               | Bind the client-facing UDP relay port (`BND.PORT`) within a fixed `MIN-MAX` range for firewalling; unset uses an ephemeral port |
 | `udp.strictreply`  | `true`          | Require UDP replies from the exact remote `host:port` contacted; set `false` to relax to host-only for compatibility (see below) |
 | `udp.advertise`    | —               | Public host (IP or hostname) advertised as the `BND.ADDR` in the UDP ASSOCIATE reply, for a proxy reached via NAT; the real relay port is kept. A hostname is resolved per association via the async resolver (bounded by `dns.timeout`), falling back to the bound relay address if it cannot be resolved — so `--check` validates only its syntax, not reachability |
-| `maxconnections`   | `1024`          | Maximum concurrent client TCP connections            |
+| `maxconnections`   | `1024`          | Maximum concurrent client TCP connections. Each needs up to three file descriptors; on Unix the soft open-file limit is raised at start-up to at least 65536 (more if `maxconnections` needs it), up to the hard limit |
 | `shutdown.draintimeout` | `10`       | Seconds shutdown waits for in-flight connections before aborting the rest. `0` severs them immediately (the most aggressive setting — it is **not** an "unlimited" drain; a shutdown then logs a warning) |
 | `logoutput`        | `stdout`        | One or more of `stdout`, `stderr`, `file`            |
 | `logfile`          | —               | File path used when `logoutput` includes `file`      |
@@ -512,7 +528,7 @@ socks pass "allow-default" {
 | `tls.acme.cache`   | —               | Directory persisting the ACME account and certificates |
 | `tls.acme.staging` | `off`           | Use Let's Encrypt staging (testing; untrusted certs) |
 | `ratelimit.connectionrate` | —        | Per-client TCP accepts as `COUNT/WINDOW_SECONDS`     |
-| `ratelimit.authfailurerate` | —       | Per-client auth failures as `COUNT/WINDOW_SECONDS`   |
+| `ratelimit.authfailurerate` | —       | Per-client auth failures as `COUNT/WINDOW_SECONDS`. Enforced across parallel connections; independently, a client address has at most 3 userlist password checks (or 16 `auth.command` runs) in progress at once; further ones wait, except logins answered from the credential cache (`auth.cachettl`) |
 | `ratelimit.concurrentconnections` | —  | Per-client concurrent accepted TCP connections       |
 | `ratelimit.byterate` | —             | Per-client bandwidth **throttle** (both directions) as `BYTES/WINDOW_SECONDS`: TCP is shaped (slowed), UDP policed (excess dropped) |
 
@@ -543,6 +559,10 @@ include: conf.d/*.conf
 
 Included files are processed in sorted path order. Include cycles are rejected
 and configuration errors report file and line context.
+
+The unspecified address (`0.0.0.0` or `::`) is never accepted as a destination,
+whatever `dns.deny` says: on Linux and macOS a connection to it reaches the
+proxy host's own loopback services.
 
 `dns.deny` accepts `private`, `linklocal`, `loopback`, `multicast`,
 `unspecified`, `documentation`, and `reserved`. For IPv4, `reserved` covers the
@@ -703,6 +723,15 @@ the request is **denied**.
 - `socks pass/block { from: CIDR [port = N] to: CIDR|HOSTNAME [port = N] [command: ...] [protocol: tcp|udp] [method: none|username] [bandwidth: BYTES/WINDOW_SECONDS] }` —
   evaluated per SOCKS request.
 
+Each directive may appear at most once in a rule, and `method`, `command`,
+`protocol` and `bandwidth` are valid only in a `socks` rule; anything else is a
+configuration error rather than being silently ignored. Dante's `log:` directive
+is accepted for compatibility (with Dante's values `connect`, `disconnect`,
+`data`, `error`, `iooperation`/`ioop`, `tcpinfo`) and has no effect.
+
+A comment starts with `#` at the beginning of a line or after whitespace. A `#`
+inside a value is rejected rather than cutting the value short.
+
 Rules can optionally be named by placing a single token between the verdict and
 the opening brace. Quoted names are accepted for readability:
 
@@ -741,6 +770,10 @@ Hostname patterns are valid only in a `socks` rule `to:` — a `from:` selector
 and a `client` rule `to:` stay IP/CIDR-only. An earlier `block { to: 10.0.0.0/8 }`
 still rejects a domain that *resolves* into a denied range, so deny-by-default
 and DNS-rebinding protection are preserved.
+
+A CONNECT request for a name that no rule could allow, whatever it resolves to,
+is refused without a DNS lookup. UDP datagrams addressed to a hostname are
+resolved first and then checked against the rules.
 
 Hostname patterns use a strict DNS-label grammar: each label is 1–63 characters
 of `a-z`, `0-9`, and `-` (not starting or ending with a hyphen), matched
@@ -965,7 +998,8 @@ installed version so the result is easy to verify. When status is invoked with
 reports output only when `--version` succeeds.
 
 **From a checkout:** run it directly — it uses an existing `target/release`
-service build if present, otherwise builds one, or takes a service binary
+service build if it is not older than the sources, otherwise builds one, or
+takes a service binary
 extracted from a [release](https://github.com/wiresock/alighieri/releases).
 Install and reconfigure operations, plus upgrades that migrate a legacy systemd
 unit, still build the version-matched `alighieri-installer-fs` companion from
@@ -1009,7 +1043,8 @@ compatibility shim that forwards to `alighieri.sh`.)
 From an extracted release, keep the archive and run `upgrade` or `install`
 directly from its root; the menu and command-line actions automatically reuse
 the archive's bundled binary. From a source checkout, those actions reuse an
-existing release build or build one with Cargo. Status, logs, and uninstall need
+existing release build if it is not older than the sources, and otherwise build
+one with Cargo. Status, logs, and uninstall need
 no source artifact.
 
 The installer puts the binary at `/usr/local/bin/alighieri`, creates a
@@ -1397,20 +1432,32 @@ inspection, stop, and uninstall, see
 
 ```
  src/
- ├── lib.rs           # Module declarations and crate documentation
- ├── main.rs          # CLI entry point, logging setup, signal handling
- ├── errors.rs        # Crate-wide `Error` enum with SOCKS5 reply mapping
- ├── net.rs           # CIDR and port-range primitives
- ├── config.rs        # Dante-inspired parser and `Config` struct
- ├── acl.rs           # Rule evaluation engine (first-match-wins, deny-by-default)
- ├── auth.rs           # Username/password database with constant-time verification
- ├── socks5.rs        # RFC 1928/1929 wire-format helpers
- ├── connection.rs    # Per-client SOCKS5 state machine
- ├── plugin.rs        # Optional, feature-gated plugin SDK
- ├── platform/         # Platform-specific integrations such as Windows Service
- ├── runtime.rs        # Shared console/service runtime helpers
- ├── server.rs        # Accept loop with semaphore-based connection limit
- └── relay.rs         # TCP bidirectional relay + UDP associate relay
+ ├── lib.rs            # Module declarations and crate documentation
+ ├── main.rs           # CLI entry point and command dispatch
+ ├── bin/              # Helper binaries: installer file helper, RDP transport and agent
+ ├── runtime.rs        # Logging, signals, reload and the server run loops
+ ├── server.rs         # Accept loop, connection limit, shutdown drain
+ ├── connection.rs     # Per-client SOCKS5 state machine
+ ├── client_stream.rs  # Plain or TLS client stream
+ ├── socks5.rs         # RFC 1928/1929 wire-format helpers
+ ├── relay.rs          # TCP bidirectional relay + UDP associate relay
+ ├── config.rs         # Dante-inspired parser and `Config` struct
+ ├── acl.rs            # Rule evaluation engine (first-match-wins, deny-by-default)
+ ├── net.rs            # CIDR, port-range and hostname-pattern primitives
+ ├── dns.rs            # Resolver, address policy (`dns.*`) and cache
+ ├── auth.rs           # Userlist, Argon2id verification, external verifier
+ ├── abuse.rs          # Per-client rate limits (`ratelimit.*`)
+ ├── throttle.rs       # Token-bucket bandwidth shaping
+ ├── tls.rs            # TLS listener and ACME certificates
+ ├── proxy_protocol.rs # PROXY protocol v1/v2 header parsing
+ ├── metrics.rs        # Counters and the HTTP metrics endpoint
+ ├── management.rs     # Machine-readable management CLI
+ ├── wizard.rs         # Browser-based configuration wizard
+ ├── plugin.rs         # Optional, feature-gated plugin SDK
+ ├── rdp/              # Optional RDP dynamic-virtual-channel egress
+ ├── platform/         # Linux and Windows integrations (service, event log)
+ ├── errors.rs         # Crate-wide `Error` enum with SOCKS5 reply mapping
+ └── util.rs           # Small shared helpers
 ```
 
 ## Rust API and plugin SDK
@@ -1418,7 +1465,7 @@ inspection, stop, and uninstall, see
 The public Rust API covers the configuration model and parser, crate-wide
 `Error`/`Result`, `Server` lifecycle, runtime shutdown/reload drivers, and the
 feature-gated plugin SDK. Alighieri is pre-1.0: within a minor release line
-(for example `0.7.x`), patch releases preserve compatibility for those
+(for example `0.9.x`), patch releases preserve compatibility for those
 documented interfaces, and intentional breaking changes require a new minor
 release. Engine, wire-protocol, relay, platform, and CLI-support internals are
 not part of that compatibility contract. See the complete
@@ -1428,7 +1475,7 @@ The `plugins` feature adds an in-process SDK:
 
 ```toml
 [dependencies]
-alighieri = { version = "0.7", features = ["plugins"] }
+alighieri = { version = "0.9", features = ["plugins"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 ```
 
@@ -1611,6 +1658,24 @@ Closing the remaining gaps (and going further) is tracked in
   and evasion risks.
 - **No BIND support.** Active-mode FTP's BIND command is not implemented; it
   is a common source of misconfiguration and rarely needed today.
+- **The proxy host's own services are reachable unless you deny them.** A
+  `socks pass` rule to `0.0.0.0/0` includes `127.0.0.1` and your private
+  networks. On any proxy that untrusted clients can reach, set
+  `dns.deny: private linklocal loopback reserved` (the public-TLS wizard
+  template does). The unspecified address is always refused.
+- **Username/password authentication is sent in clear text** unless the
+  listener uses `tls.*`. Do not use `socksmethod: username` across an untrusted
+  network without TLS.
+- **Rate limits are per source IP address.** Clients behind one NAT share a
+  budget, and a client with many addresses (an IPv6 `/64`, for instance) gets
+  one budget per address. Treat `ratelimit.*` as damage limitation, not as
+  access control.
+- **The metrics endpoint is unauthenticated** and is refused on non-loopback
+  addresses unless `metrics.allowpublic` is set.
+- **Logs contain client addresses, usernames and destinations.** Protect and
+  retain them accordingly.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 

@@ -497,6 +497,139 @@ socks pass { protocol: tcp command: connect }
 }
 
 #[tokio::test]
+async fn connect_to_unspecified_address_does_not_reach_loopback() {
+    // The OS treats a connect to 0.0.0.0 as one to the local host, and
+    // 0.0.0.0 matches neither `to: 127.0.0.0/8` nor the `loopback` deny
+    // category. It must be refused outright, or a client reaches
+    // loopback-only services on the proxy host past the loopback rules.
+    let echo = start_echo_server().await;
+    let cfg = Config::parse(
+        r#"
+internal: 127.0.0.1:0
+client pass { }
+socks block { to: 127.0.0.0/8 }
+socks pass { protocol: tcp command: connect }
+"#,
+    )
+    .unwrap();
+    let (_handle, proxy_addr) = start_proxy_with_config(cfg).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    handshake_noauth(&mut client).await;
+
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(
+        reply[1], 0x04,
+        "CONNECT to 0.0.0.0 must be refused as unreachable, got reply 0x{:02x}",
+        reply[1]
+    );
+}
+
+#[tokio::test]
+async fn unknown_command_gets_command_not_supported_reply() {
+    // RFC 1928 §6: an unsupported command is answered with reply 0x07, not a
+    // silent close.
+    let (_handle, proxy_addr) = start_proxy().await;
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    handshake_noauth(&mut client).await;
+
+    client
+        .write_all(&[0x05, 0x09, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+        .await
+        .unwrap();
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], 0x05);
+    assert_eq!(reply[1], 0x07, "got reply 0x{:02x}", reply[1]);
+    // The whole request was consumed before the reply, so the connection ends
+    // with an orderly close. A reset here could destroy the reply on its way
+    // to the client.
+    let mut rest = [0u8; 1];
+    assert_eq!(client.read(&mut rest).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn new_connections_are_closed_promptly_while_draining() {
+    // During the shutdown drain nothing serves new connections. They must be
+    // closed at once rather than accepted by the kernel and left to hang, and
+    // the in-flight connection must keep working meanwhile.
+    let echo = start_echo_server().await;
+    let server = std::sync::Arc::new(Server::bind(permissive_config()).await.unwrap());
+    let proxy_addr = server.local_addr().unwrap();
+    let runner = tokio::spawn({
+        let server = server.clone();
+        async move { server.run().await.ok() }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut held = TcpStream::connect(proxy_addr).await.unwrap();
+    handshake_noauth(&mut held).await;
+    request_connect(&mut held, echo).await;
+
+    server.begin_shutdown();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut late = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(3), late.read(&mut byte))
+        .await
+        .expect("a connection arriving during the drain must not hang");
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "expected a close, got {read:?}"
+    );
+
+    held.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    held.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("the drain ends once the in-flight connection closes")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn connect_no_rule_could_allow_is_denied_without_resolving() {
+    // This client has no rule that could allow any CONNECT. The name must not
+    // be resolved: a failed lookup would answer 0x04 (host unreachable) where
+    // a resolvable name answers 0x02, telling the client which names exist.
+    let cfg = Config::parse(
+        r#"
+internal: 127.0.0.1:0
+client pass { }
+socks pass { protocol: udp command: udpassociate }
+"#,
+    )
+    .unwrap();
+    let (_handle, proxy_addr) = start_proxy_with_config(cfg).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    handshake_noauth(&mut client).await;
+
+    let host = b"no-such-host.invalid";
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    req.extend_from_slice(host);
+    req.extend_from_slice(&80u16.to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(
+        reply[1], 0x02,
+        "expected 'not allowed by ruleset', got reply 0x{:02x}",
+        reply[1]
+    );
+}
+
+#[tokio::test]
 async fn udp_associate_handshake() {
     let (_handle, proxy_addr) = start_proxy().await;
 
@@ -580,7 +713,7 @@ socks pass {
     let probe = match TcpListener::bind("[::]:0").await {
         Ok(l) => l,
         Err(e) => {
-            if dual_stack_v4_mapped_required() {
+            if dual_stack_v4_mapped_required() && !host_lacks_ipv6(&e) {
                 panic!("cannot bind [::]:0 on a platform that must support dual-stack UDP ASSOCIATE: {e}");
             }
             eprintln!("skipping udp_associate_relays_for_mapped_client_on_dual_stack_listener: cannot bind [::]:0: {e}");
@@ -644,12 +777,28 @@ fn dual_stack_v4_mapped_required() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
+/// `true` when `error` says the host has no IPv6 at all (a kernel or container
+/// built without it). That is an environment limit, not a regression, so the
+/// IPv6 tests skip rather than fail — unlike any other bind error on a
+/// first-class Unix host, which still fails loudly.
+fn host_lacks_ipv6(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 #[tokio::test]
 async fn udp_associate_ipv6_client_round_trips() {
     let listener = match TcpListener::bind("[::1]:0").await {
         Ok(l) => l,
         Err(e) => {
-            if dual_stack_v4_mapped_required() {
+            if dual_stack_v4_mapped_required() && !host_lacks_ipv6(&e) {
                 panic!("cannot bind [::1]:0 on a first-class Unix CI host: {e}");
             }
             eprintln!("skipping udp_associate_ipv6_client_round_trips: {e}");
@@ -1928,6 +2077,64 @@ socks pass {{ from: 0.0.0.0/0 to: 0.0.0.0/0 protocol: tcp command: connect }}
     // Wrong credentials are rejected.
     let mut bad = TcpStream::connect(addr).await.unwrap();
     assert!(!handshake_username(&mut bad, "alice", "wrong").await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_login_does_not_wait_behind_slow_checks_from_the_same_address() {
+    // Users behind one address (NAT, a port forwarder) share its limit on
+    // concurrent verifications. One user's slow checks may use that up, but a
+    // login that is answered from the credential cache needs no verification.
+    let dir = tempfile::Builder::new()
+        .prefix("alighieri-auth")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let script = dir.path().join("verify.sh");
+    std::fs::write(
+        &script,
+        "read u\nread p\n[ \"$u\" = slow ] && exec sleep 5\n[ \"$u\" = alice ] && [ \"$p\" = secret ]\n",
+    )
+    .unwrap();
+    let cfg = Config::parse(&format!(
+        r#"
+internal: 127.0.0.1:0
+external: 127.0.0.1
+socksmethod: username
+auth.command: /bin/sh {}
+client pass {{ from: 0.0.0.0/0 to: 0.0.0.0/0 }}
+socks pass {{ from: 0.0.0.0/0 to: 0.0.0.0/0 protocol: tcp command: connect }}
+"#,
+        script.display()
+    ))
+    .unwrap();
+    let (_proxy, addr) = start_proxy_with_config(cfg).await;
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    assert!(handshake_username(&mut first, "alice", "secret").await);
+
+    // More slow checks than one address may run at once.
+    let slow: Vec<_> = (0..24)
+        .map(|_| {
+            tokio::spawn(async move {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                handshake_username(&mut stream, "slow", "x").await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut again = TcpStream::connect(addr).await.unwrap();
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(2),
+        handshake_username(&mut again, "alice", "secret"),
+    )
+    .await
+    .expect("a cached login must not wait behind the slow checks");
+    assert!(accepted);
+
+    for task in slow {
+        task.abort();
+    }
 }
 
 #[tokio::test]

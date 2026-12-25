@@ -271,13 +271,36 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
 
+  # Rebuild and verify the exact publishable archive once more before
+  # publication. `cargo package` compiles the crate, which runs dependency build
+  # scripts and proc macros, so it must not share a job with `id-token: write`:
+  # that permission lets any process in the job request an OIDC token from the
+  # first step on, not only after the authentication step. This job has the
+  # workflow default (`contents: read`) and no environment.
+  verify-crate:
+    name: verify crate package
+    if: needs.validate-release.outputs.trusted-publish == 'true'
+    needs: [validate-release, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Re-verify crates.io package
+        run: cargo package --locked
+
   # v0.4.0 remains a manual `cargo publish` so the crate can be claimed and its
   # GitHub trusted publisher configured. Only strictly later versions reach
   # this job. Configure the `crates-io` environment with required reviewers.
+  #
+  # This is the only job that can mint the crates.io OIDC token, so it never
+  # builds: verification happened in `verify-crate`, and `cargo publish
+  # --no-verify` only assembles the archive from this same commit. Cargo cannot
+  # upload a prebuilt `.crate`, so there is no artifact to hand over.
   publish-crate:
     name: publish crate
     if: needs.validate-release.outputs.trusted-publish == 'true'
-    needs: [validate-release, release]
+    needs: [validate-release, verify-crate]
     runs-on: ubuntu-latest
     environment:
       name: crates-io
@@ -288,10 +311,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-      # Rebuild the exact publishable archive after environment approval but
-      # before requesting any OIDC credential.
-      - name: Re-verify crates.io package
-        run: cargo package --locked
       - name: Check whether this exact version is already published
         id: registry
         env:
@@ -327,9 +346,9 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
       - name: Publish to crates.io
         if: steps.registry.outputs.published == 'false'
-        # The exact archive was already built and verified before OIDC. Avoid
-        # running package build scripts or proc macros while the short-lived
-        # publication credential is present.
+        # The archive was built and verified in `verify-crate`, which cannot
+        # request an OIDC token. Do not run package build scripts or proc
+        # macros in this job, where the publication credential is available.
         run: cargo publish --locked --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

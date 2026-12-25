@@ -80,15 +80,15 @@ pub enum Command {
 }
 
 impl Command {
-    /// Decodes a command byte, returning a protocol error for unknown values.
+    /// Decodes a command byte. An unknown value is
+    /// [`Error::CommandNotSupported`], which the connection answers with reply
+    /// `0x07` as RFC 1928 §6 asks, rather than closing without a word.
     pub(crate) fn from_u8(b: u8) -> Result<Command> {
         match b {
             0x01 => Ok(Command::Connect),
             0x02 => Ok(Command::Bind),
             0x03 => Ok(Command::UdpAssociate),
-            other => Err(Error::Protocol(format!(
-                "unknown command byte 0x{other:02x}"
-            ))),
+            _ => Err(Error::CommandNotSupported),
         }
     }
 }
@@ -358,7 +358,10 @@ pub async fn read_request<R: AsyncRead + Unpin>(r: &mut R) -> Result<Request> {
             "unsupported SOCKS version 0x{ver:02x} in request"
         )));
     }
-    let cmd = Command::from_u8(r.read_u8().await?)?;
+    // An unknown command is reported only after the whole request has been
+    // read. Replying with part of the request still unread makes the close a
+    // reset, and a reset can destroy the reply before the client reads it.
+    let cmd = Command::from_u8(r.read_u8().await?);
     let rsv = r.read_u8().await?;
     if rsv != 0x00 {
         return Err(Error::Protocol(format!(
@@ -366,7 +369,10 @@ pub async fn read_request<R: AsyncRead + Unpin>(r: &mut R) -> Result<Request> {
         )));
     }
     let dest = read_target_addr(r).await?;
-    Ok(Request { command: cmd, dest })
+    Ok(Request {
+        command: cmd?,
+        dest,
+    })
 }
 
 /// Writes a SOCKS5 reply (`VER, REP, RSV, ATYP, BND.ADDR, BND.PORT`).

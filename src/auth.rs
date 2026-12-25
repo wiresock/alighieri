@@ -28,7 +28,7 @@ use password_hash::{
     rand_core::{OsRng, RngCore},
     PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::errors::{Error, Result};
 use crate::util::constant_time_eq;
@@ -42,6 +42,14 @@ const MAX_CONCURRENT_PASSWORD_VERIFICATIONS: usize = 4;
 /// CPU-bound `MAX_CONCURRENT_PASSWORD_VERIFICATIONS`; excess handshakes wait for
 /// a slot and are denied if they cannot obtain one within the handshake timeout.
 const MAX_CONCURRENT_AUTH_COMMANDS: usize = 64;
+/// Most credential workers one client may occupy at once (further checks wait
+/// their turn). Each is below the size of the pool it draws on, so one client
+/// flooding bogus logins always leaves workers free for the others. A check
+/// answered from the credential cache needs no worker and does not wait.
+pub(crate) const MAX_PASSWORD_VERIFICATIONS_PER_CLIENT: usize =
+    MAX_CONCURRENT_PASSWORD_VERIFICATIONS - 1;
+/// As [`MAX_PASSWORD_VERIFICATIONS_PER_CLIENT`], for `auth.command`.
+pub(crate) const MAX_AUTH_COMMANDS_PER_CLIENT: usize = MAX_CONCURRENT_AUTH_COMMANDS / 4;
 /// Upper bound on how long the detached reaper waits for a killed verifier child
 /// to terminate before giving up. A SIGKILLed process dies almost immediately;
 /// this only guards against one briefly stuck uninterruptibly, after which the
@@ -87,7 +95,7 @@ impl UserDb {
 
     /// Loads credentials from a userlist file.
     pub fn load(path: &Path) -> Result<UserDb> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
+        let text = read_regular_file(path).map_err(|e| {
             Error::Config(format!("failed to read userlist {}: {e}", path.display()))
         })?;
         UserDb::parse(&text)
@@ -95,6 +103,10 @@ impl UserDb {
 
     /// Parses credentials from the userlist text format.
     pub fn parse(text: &str) -> Result<UserDb> {
+        // Editors on Windows often save UTF-8 with a byte-order mark. Left in
+        // place it glues itself to the first line, turning a `# alighieri …`
+        // Argon2 directive or a comment into a bogus plaintext entry.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut users = HashMap::new();
         for (i, line) in text.lines().enumerate() {
             let lineno = i + 1;
@@ -105,7 +117,7 @@ impl UserDb {
                 if users.contains_key(&user) {
                     tracing::warn!(
                         line = lineno,
-                        user = %user,
+                        user = %crate::util::LogSafe(&user),
                         "duplicate userlist username; the later entry overrides the earlier one"
                     );
                 }
@@ -129,7 +141,7 @@ impl UserDb {
             if users.contains_key(user) {
                 tracing::warn!(
                     line = lineno,
-                    user = %user,
+                    user = %crate::util::LogSafe(user),
                     "duplicate userlist username; the later entry overrides the earlier one"
                 );
             }
@@ -214,6 +226,28 @@ impl UserDb {
         password: &str,
         cache_ttl: Option<Duration>,
     ) -> bool {
+        self.verify_async_holding(username, password, cache_ttl, ())
+            .await
+    }
+
+    /// Whether these credentials were verified recently enough to be accepted
+    /// without occupying a worker. The answer is a verdict on the password, so
+    /// it counts as a check for rate limiting.
+    pub fn is_cached(&self, username: &str, password: &str, cache_ttl: Option<Duration>) -> bool {
+        cache_ttl.is_some() && self.verified.contains(username, password)
+    }
+
+    /// [`Self::verify_async`], keeping `hold` alive for as long as the check
+    /// occupies a password worker. That can be longer than this future lives: a
+    /// hash cannot be interrupted, so it runs on after a timeout drops the
+    /// future.
+    pub async fn verify_async_holding<H: Send + 'static>(
+        &self,
+        username: &str,
+        password: &str,
+        cache_ttl: Option<Duration>,
+        hold: H,
+    ) -> bool {
         let cached = cache_ttl.and_then(|ttl| {
             let tag = self.verified.tag(username, password)?;
             Some((tag, ttl))
@@ -230,6 +264,8 @@ impl UserDb {
             return false;
         };
         let ok = tokio::task::spawn_blocking(move || {
+            // Dropped in reverse order: the worker first, then what counts it.
+            let _hold = hold;
             let _permit = permit;
             verify_stored(stored.as_ref(), &password)
         })
@@ -289,6 +325,11 @@ impl CommandAuth {
         })
     }
 
+    /// As [`UserDb::is_cached`], for the command's verified credentials.
+    pub fn is_cached(&self, username: &str, password: &str, cache_ttl: Option<Duration>) -> bool {
+        cache_ttl.is_some() && self.verified.contains(username, password)
+    }
+
     /// Verifies `username`/`password` by running the command. The command
     /// execution — acquiring a concurrency slot, spawning the verifier, delivering
     /// the credentials, and awaiting its verdict — is bounded by `timeout` (an
@@ -303,6 +344,21 @@ impl CommandAuth {
         password: &str,
         cache_ttl: Option<Duration>,
         timeout: Duration,
+    ) -> AuthOutcome {
+        self.verify_async_holding(username, password, cache_ttl, timeout, ())
+            .await
+    }
+
+    /// [`Self::verify_async`], keeping `hold` alive for as long as the check
+    /// occupies a concurrency slot. A killed verifier can take a while to die,
+    /// so that can be longer than this future lives.
+    pub async fn verify_async_holding<H: Send + 'static>(
+        &self,
+        username: &str,
+        password: &str,
+        cache_ttl: Option<Duration>,
+        timeout: Duration,
+        hold: H,
     ) -> AuthOutcome {
         // Reject credentials containing a stdin line delimiter (LF or CR) or a
         // NUL up front — before any cache/tag work — so such pathological input
@@ -327,7 +383,8 @@ impl CommandAuth {
         // and the wait for a verdict — by `timeout`. On expiry the in-flight
         // child is killed and reaped out of band by its guard, and the timeout is
         // surfaced distinctly so callers log it like the userlist path.
-        let allowed = match tokio::time::timeout(timeout, self.run(username, password)).await {
+        let allowed = match tokio::time::timeout(timeout, self.run(username, password, hold)).await
+        {
             Ok(ok) => ok,
             Err(_) => {
                 // The connection layer logs the timeout at WARN (with peer/user);
@@ -349,7 +406,7 @@ impl CommandAuth {
         AuthOutcome::Allowed
     }
 
-    async fn run(&self, username: &str, password: &str) -> bool {
+    async fn run<H: Send + 'static>(&self, username: &str, password: &str, hold: H) -> bool {
         // Cap concurrent verifier processes so a burst of handshakes cannot fork
         // an unbounded number of children. When saturated this awaits a free slot
         // until the surrounding `timeout` denies the attempt. The owned permit is
@@ -378,7 +435,7 @@ impl CommandAuth {
         // The guard kills and reaps the child on every exit from here — including
         // cancellation when the surrounding `timeout` fires mid-run — and holds
         // the permit until that reap completes.
-        let mut guard = ChildReaper::new(child, permit);
+        let mut guard = ChildReaper::new(child, (permit, hold));
         // Deliver the two credential lines as separate chunks, so stdin delivery
         // does not allocate one buffer holding both secrets. If delivery fails —
         // the verifier exited or closed stdin before reading them — the
@@ -409,23 +466,25 @@ impl CommandAuth {
     }
 }
 
-/// Owns a spawned verifier child (and its concurrency permit) and guarantees the
+/// Owns a spawned verifier child (and `slots`, which count it: the concurrency
+/// permit and the caller's per-client one, released in that order) and
+/// guarantees the
 /// child is killed and reaped even if the future is cancelled (e.g. the
 /// verification timeout fires mid-run). Reaping runs in a detached task so it
 /// neither blocks nor extends the caller; on the normal path the child is
-/// awaited directly and the guard disarmed. The permit is held until the reap
-/// completes, so the concurrency slot is not freed while the child is still
+/// awaited directly and the guard disarmed. The slots are held until the reap
+/// completes, so they are not freed while the child is still
 /// terminating. `kill_on_drop` backstops the kill if no runtime is available.
-struct ChildReaper {
+struct ChildReaper<S: Send + 'static> {
     child: Option<tokio::process::Child>,
-    permit: Option<OwnedSemaphorePermit>,
+    slots: Option<S>,
 }
 
-impl ChildReaper {
-    fn new(child: tokio::process::Child, permit: OwnedSemaphorePermit) -> Self {
+impl<S: Send + 'static> ChildReaper<S> {
+    fn new(child: tokio::process::Child, slots: S) -> Self {
         ChildReaper {
             child: Some(child),
-            permit: Some(permit),
+            slots: Some(slots),
         }
     }
 
@@ -433,18 +492,18 @@ impl ChildReaper {
         self.child.as_mut().expect("child present until disarmed")
     }
 
-    /// Releases the child and its permit once the child has already been reaped,
+    /// Releases the child and its slots once the child has already been reaped,
     /// making `Drop` a no-op.
     fn disarm(&mut self) {
         self.child = None;
-        self.permit = None;
+        self.slots = None;
     }
 }
 
-impl Drop for ChildReaper {
+impl<S: Send + 'static> Drop for ChildReaper<S> {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let permit = self.permit.take();
+            let slots = self.slots.take();
             let _ = child.start_kill();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
@@ -454,11 +513,11 @@ impl Drop for ChildReaper {
                     // running. On timeout `child` drops here, so `kill_on_drop`
                     // plus tokio's orphan queue take over the reap.
                     let _ = tokio::time::timeout(REAP_WAIT_TIMEOUT, child.wait()).await;
-                    // Release the concurrency slot only now the child is reaped.
-                    drop(permit);
+                    // Release the slots only now the child is reaped.
+                    drop(slots);
                 });
             }
-            // With no runtime, `child` and `permit` drop now; `kill_on_drop` plus
+            // With no runtime, `child` and `slots` drop now; `kill_on_drop` plus
             // the orphan queue reap the child.
         }
     }
@@ -502,6 +561,11 @@ impl VerifiedCache {
             .hash_password_into(&material, &self.salt, &mut tag)
             .ok()?;
         Some(tag)
+    }
+
+    fn contains(&self, username: &str, password: &str) -> bool {
+        self.tag(username, password)
+            .is_some_and(|tag| self.check(username, &tag, Instant::now()))
     }
 
     fn check(&self, username: &str, tag: &[u8; CACHE_TAG_LEN], now: Instant) -> bool {
@@ -561,6 +625,45 @@ fn verify_stored(stored: Option<&StoredCredential>, password: &str) -> bool {
     }
 }
 
+/// Reads `path` as text, refusing anything that is not a regular file.
+///
+/// A userlist path that names a FIFO (or a device) would block the read
+/// forever — on a reload, in a blocking thread that then also keeps the
+/// process from exiting. Opening without blocking and checking the file type
+/// first turns that into an immediate, explained error. Symbolic links to a
+/// regular file are followed, as before.
+#[doc(hidden)]
+pub fn read_regular_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Without this, opening a FIFO blocks until a writer appears.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Upper bounds on the Argon2 cost parameters accepted from a userlist. They
+/// sit far above the defaults Alighieri writes (19 MiB, 2 passes, 1 lane) and
+/// above current hardening guidance, while keeping one verification to a
+/// bounded amount of memory and CPU time.
+const MAX_ARGON2_MEMORY_KIB: u32 = 1024 * 1024;
+const MAX_ARGON2_ITERATIONS: u32 = 64;
+const MAX_ARGON2_PARALLELISM: u32 = 16;
+
 impl StoredCredential {
     fn parse_argon2(phc: &str) -> std::result::Result<Self, String> {
         let parsed = PasswordHash::new(phc).map_err(|e| e.to_string())?;
@@ -569,6 +672,30 @@ impl StoredCredential {
         }
         if parsed.hash.is_none() {
             return Err("missing hash output".into());
+        }
+        // The cost parameters come from the file and are honoured on every
+        // login for that user. Unbounded, one entry (say `t=4000000`) lets a
+        // few login attempts pin every verification slot for hours and take
+        // authentication down for everyone, so refuse costs no deployment
+        // needs.
+        let params = argon2::Params::try_from(&parsed).map_err(|e| e.to_string())?;
+        if params.m_cost() > MAX_ARGON2_MEMORY_KIB {
+            return Err(format!(
+                "memory cost m={} KiB exceeds the supported maximum of {MAX_ARGON2_MEMORY_KIB} KiB",
+                params.m_cost()
+            ));
+        }
+        if params.t_cost() > MAX_ARGON2_ITERATIONS {
+            return Err(format!(
+                "time cost t={} exceeds the supported maximum of {MAX_ARGON2_ITERATIONS}",
+                params.t_cost()
+            ));
+        }
+        if params.p_cost() > MAX_ARGON2_PARALLELISM {
+            return Err(format!(
+                "parallelism p={} exceeds the supported maximum of {MAX_ARGON2_PARALLELISM}",
+                params.p_cost()
+            ));
         }
         Ok(StoredCredential::Argon2(phc.to_string()))
     }
@@ -733,6 +860,73 @@ mod tests {
     }
 
     #[test]
+    fn userlist_with_byte_order_mark_parses_like_one_without() {
+        // A BOM must not glue itself to the first line: the Argon2 directive
+        // has to stay a directive, and a leading comment a comment.
+        let line = UserDb::hash_user_line("alice", "s3cr3t").unwrap();
+        let db = UserDb::parse(&format!("\u{feff}{line}\nbob:hunter2\n")).unwrap();
+        assert_eq!(db.len(), 2);
+        assert!(db.verify("alice", "s3cr3t"));
+        assert!(db.verify("bob", "hunter2"));
+
+        let db = UserDb::parse("\u{feff}# a comment\nbob:hunter2\n").unwrap();
+        assert_eq!(db.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn userlist_that_is_a_fifo_is_refused_instead_of_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("users");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        // Would hang here forever before; the test harness has no timeout, so a
+        // regression shows up as a stuck run rather than a pass.
+        let err = UserDb::load(&fifo).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "got: {err}");
+    }
+
+    #[test]
+    fn userlist_reached_through_a_symlink_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-users");
+        std::fs::write(&real, "alice:s3cr3t\n").unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("users");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(UserDb::load(&link).unwrap().verify("alice", "s3cr3t"));
+        }
+        assert!(UserDb::load(&real).unwrap().verify("alice", "s3cr3t"));
+    }
+
+    #[test]
+    fn argon2_cost_parameters_are_bounded() {
+        let salt_and_hash = "c29tZXJhbmRvbXNhbHQ$C7It2r7AayL9ud0k5lZByEYkYBm2MDc36XwDo7OZH34";
+        for (params, needle) in [
+            ("m=19456,t=4000000,p=1", "time cost"),
+            ("m=4194304,t=2,p=1", "memory cost"),
+            ("m=19456,t=2,p=200", "parallelism"),
+        ] {
+            let err = UserDb::parse(&format!(
+                "# alighieri:user:argon2:616c696365:$argon2id$v=19${params}${salt_and_hash}"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "{params}: unexpected error {err}"
+            );
+        }
+        // The largest accepted costs still load.
+        UserDb::parse(&format!(
+            "# alighieri:user:argon2:616c696365:$argon2id$v=19$m=1048576,t=64,p=16${salt_and_hash}"
+        ))
+        .unwrap();
+    }
+
+    #[test]
     fn invalid_argon2_hash_is_rejected() {
         let err = UserDb::parse("# alighieri:user:argon2:616c696365:$argon2id$not-a-valid-phc")
             .unwrap_err();
@@ -890,6 +1084,56 @@ mod tests {
         // A wrong password misses the cache and still fails the full check.
         assert!(!db.verify_async("alice", "wrong", ttl).await);
         assert!(db.verify_async("alice", "s3cr3t", ttl).await);
+        // The probe used to skip the wait for a worker agrees, and says nothing
+        // when caching is off.
+        assert!(db.is_cached("alice", "s3cr3t", ttl));
+        assert!(!db.is_cached("alice", "wrong", ttl));
+        assert!(!db.is_cached("bob", "s3cr3t", ttl));
+        assert!(!db.is_cached("alice", "s3cr3t", None));
+    }
+
+    #[tokio::test]
+    async fn a_hash_keeps_its_hold_after_the_check_is_abandoned() {
+        // `spawn_blocking` work cannot be cancelled: when a timeout drops the
+        // check, the hash runs on and still occupies its worker, so whatever
+        // counts that worker must live as long as the hash does.
+        let phc = format!(
+            "$argon2id$v=19$m=8192,t=32,p=1${}",
+            DUMMY_ARGON2_HASH.split("p=1$").nth(1).unwrap()
+        );
+        let encoded: String = "alice".bytes().map(|b| format!("{b:02x}")).collect();
+        let db = Arc::new(
+            UserDb::parse(&format!("{ARGON2_DIRECTIVE_PREFIX}{encoded}:{phc}\n")).unwrap(),
+        );
+
+        // Whether the hash had started when the check was dropped depends on
+        // scheduling (and on other tests sharing the workers), so try a few
+        // times; a hold tied to the future instead is released every time.
+        let mut outlived = false;
+        for _ in 0..500 {
+            let hold = Arc::new(());
+            let check = tokio::spawn({
+                let (db, hold) = (db.clone(), hold.clone());
+                async move { db.verify_async_holding("alice", "x", None, hold).await }
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let finished = check.is_finished();
+            check.abort();
+            let _ = check.await;
+            if !finished && Arc::strong_count(&hold) == 2 {
+                outlived = true;
+                // And it is released once the hash ends.
+                for _ in 0..600 {
+                    if Arc::strong_count(&hold) == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert_eq!(Arc::strong_count(&hold), 1);
+                break;
+            }
+        }
+        assert!(outlived, "the hold must live as long as the hash");
     }
 
     #[tokio::test]
@@ -1026,6 +1270,81 @@ mod tests {
                 .await,
             AuthOutcome::TimedOut
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slots_are_released_only_once_the_killed_verifier_is_gone() {
+        // Records, at the moment the slots are released, whether the process
+        // they count still exists (a zombie does: it has not been reaped).
+        struct Slots {
+            pid: libc::pid_t,
+            gone: std::sync::mpsc::Sender<bool>,
+        }
+        impl Drop for Slots {
+            fn drop(&mut self) {
+                // SAFETY: signal 0 only checks that the process exists.
+                let gone = unsafe { libc::kill(self.pid, 0) } != 0;
+                let _ = self.gone.send(gone);
+            }
+        }
+
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as libc::pid_t;
+        let (gone, released) = std::sync::mpsc::channel();
+        drop(ChildReaper::new(child, Slots { pid, gone }));
+
+        let gone = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(gone) = released.try_recv() {
+                    break gone;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the slots must be released");
+        assert!(
+            gone,
+            "the slots were released before the process was reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_verifier_keeps_the_callers_hold() {
+        let auth = CommandAuth::new(&[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exec sleep 30".to_string(),
+        ])
+        .unwrap();
+        let hold = Arc::new(());
+        let outcome = auth
+            .verify_async_holding(
+                "alice",
+                "secret",
+                None,
+                Duration::from_millis(200),
+                hold.clone(),
+            )
+            .await;
+        assert_eq!(outcome, AuthOutcome::TimedOut);
+        // The reaping task shares this single-threaded runtime and has not run
+        // yet, so the killed process is still accounted for. (That the slots
+        // then outlast the process is the previous test's subject.)
+        assert_eq!(Arc::strong_count(&hold), 2);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&hold) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the hold is released once the verifier is reaped");
     }
 
     #[cfg(unix)]

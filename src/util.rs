@@ -31,9 +31,102 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Idle time before the kernel starts probing a silent TCP connection, and the
+/// gap between probes.
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(120);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Turns on TCP keepalive for a proxied connection.
+///
+/// A relay with no idle timeout (`iotimeout: 0`, the default) waits on both
+/// peers indefinitely. A peer that vanishes without closing — a host that
+/// loses power, a NAT that drops the mapping — sends nothing more, so without
+/// keepalive its connection would hold a slot and two sockets until restart.
+/// With it the kernel probes the silent peer and fails the socket after a few
+/// unanswered probes. Idle-but-live connections are unaffected.
+pub(crate) fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
+
+/// Displays untrusted text (a client-supplied username, say) safely in a log
+/// line.
+///
+/// An ordinary value is written as-is, so log output for well-formed input is
+/// unchanged. A value that could be mistaken for log structure — one holding a
+/// control character (a newline forges a second line, an escape sequence
+/// recolours the terminal), whitespace or `=` (which forge an extra `key=value`
+/// field), a quote, a backslash or any other non-printable character — is
+/// written in its quoted, escaped `Debug` form instead.
+pub struct LogSafe<'a>(pub &'a str);
+
+impl std::fmt::Display for LogSafe<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `escape_debug` yields the character itself only when it is printable
+        // and needs no escaping; anything else expands to several characters.
+        let plain = !self.0.is_empty()
+            && self
+                .0
+                .chars()
+                .all(|c| !c.is_whitespace() && c != '=' && c.escape_debug().len() == 1);
+        if plain {
+            f.write_str(self.0)
+        } else {
+            write!(f, "{:?}", self.0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn keepalive_is_enabled_on_a_connected_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert!(!socket2::SockRef::from(&stream).keepalive().unwrap());
+        enable_tcp_keepalive(&stream).unwrap();
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+    }
+
+    #[test]
+    fn log_safe_leaves_ordinary_values_untouched() {
+        for value in [
+            "alice",
+            "bob.smith@example.com",
+            "user-01_x+y",
+            "Zoë",
+            "用户",
+        ] {
+            assert_eq!(LogSafe(value).to_string(), value);
+        }
+    }
+
+    #[test]
+    fn log_safe_quotes_anything_that_could_forge_log_structure() {
+        // A newline would start a forged log line; ESC would inject terminal
+        // control sequences; a space or `=` would forge another field.
+        assert_eq!(
+            LogSafe("x\n2026-01-01 WARN forged").to_string(),
+            r#""x\n2026-01-01 WARN forged""#
+        );
+        assert_eq!(LogSafe("a\u{1b}[31mb").to_string(), r#""a\u{1b}[31mb""#);
+        assert_eq!(
+            LogSafe("bob peer=1.2.3.4").to_string(),
+            r#""bob peer=1.2.3.4""#
+        );
+        assert_eq!(LogSafe("a=b").to_string(), r#""a=b""#);
+        assert_eq!(LogSafe("say\"hi\"").to_string(), r#""say\"hi\"""#);
+        assert_eq!(LogSafe("back\\slash").to_string(), r#""back\\slash""#);
+        // A bidirectional override reorders what a reader sees.
+        assert_eq!(LogSafe("a\u{202e}b").to_string(), r#""a\u{202e}b""#);
+        assert_eq!(LogSafe("").to_string(), r#""""#);
+    }
 
     #[test]
     fn constant_time_eq_basic() {

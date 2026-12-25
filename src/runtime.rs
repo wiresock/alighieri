@@ -27,9 +27,110 @@ pub async fn run_server_until_shutdown<F>(config: Config, shutdown: F) -> Result
 where
     F: Future<Output = ()>,
 {
+    raise_fd_limit(&config);
     let server = Server::bind(config).await?;
     run_bound_server_until_shutdown(server, shutdown).await
 }
+
+/// File descriptors one relayed connection can hold: the client socket, the
+/// upstream socket and, for a UDP association, a second relay socket.
+#[cfg(unix)]
+const FDS_PER_CONNECTION: u64 = 3;
+
+/// Descriptors kept aside for everything that is not a relayed connection:
+/// listeners, log files, DNS lookups, the metrics endpoint, auth helpers.
+#[cfg(unix)]
+const FD_HEADROOM: u64 = 512;
+
+/// Soft descriptor limit asked for regardless of `maxconnections`, so a
+/// reload that raises it does not immediately run short.
+#[cfg(unix)]
+const FD_LIMIT_FLOOR: u64 = 65_536;
+
+/// Descriptors needed to serve `max_connections` at once.
+#[cfg(unix)]
+fn fds_needed(max_connections: usize) -> u64 {
+    (max_connections as u64)
+        .saturating_mul(FDS_PER_CONNECTION)
+        .saturating_add(FD_HEADROOM)
+}
+
+/// Raises the soft open-file limit towards the hard limit so the configured
+/// `maxconnections` can actually be reached.
+///
+/// Service managers start processes with a low soft limit (1024 under systemd,
+/// 256 under launchd) while `maxconnections` defaults to 1024 and each relayed
+/// connection needs at least two descriptors. Left alone, the server runs out
+/// of descriptors at a fraction of its configured capacity and then fails
+/// accepts and outbound connects. Raising the soft limit is the conventional
+/// remedy; the hard limit — the administrator's actual cap — is respected, and
+/// a warning says so when it is too low for the configuration.
+#[cfg(unix)]
+// `rlim_t` is `u64` on Linux and macOS but not on every Unix.
+#[allow(clippy::unnecessary_cast)]
+fn raise_fd_limit(config: &Config) {
+    let needed = fds_needed(config.max_connections);
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable `rlimit` for the duration of the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        tracing::warn!(error = %io::Error::last_os_error(), "could not read the open-file limit");
+        return;
+    }
+    let soft = limit.rlim_cur as u64;
+    let hard = limit.rlim_max as u64;
+    let mut target = needed.max(FD_LIMIT_FLOOR).min(hard);
+    while target > soft {
+        let wanted = libc::rlimit {
+            rlim_cur: target as libc::rlim_t,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: `wanted` is a valid `rlimit`; the call only reads it.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) } == 0 {
+            tracing::debug!(from = soft, to = target, "raised the open-file limit");
+            break;
+        }
+        // Some systems (macOS) refuse a soft limit above a kernel maximum even
+        // when the hard limit is "unlimited". Step down until one is accepted,
+        // below `needed` too: a partial raise still beats the starting limit,
+        // and the warning below reports the shortfall.
+        let Some(lower) = next_lower_fd_target(target, soft) else {
+            tracing::warn!(
+                error = %io::Error::last_os_error(),
+                limit = target,
+                "could not raise the open-file limit"
+            );
+            target = soft;
+            break;
+        };
+        target = lower;
+    }
+    let effective = target.max(soft);
+    if effective < needed {
+        tracing::warn!(
+            open_file_limit = effective,
+            needed,
+            maxconnections = config.max_connections,
+            "the open-file limit is too low for 'maxconnections': connections will start \
+             failing before that many are open — raise the hard limit (systemd 'LimitNOFILE=', \
+             launchd 'HardResourceLimits', or 'ulimit -Hn') or lower 'maxconnections'"
+        );
+    }
+}
+
+/// The next soft limit to try after `target` was refused: half of it, but
+/// still above the current `soft` limit. `None` once nothing above `soft` is
+/// left to try.
+#[cfg(unix)]
+fn next_lower_fd_target(target: u64, soft: u64) -> Option<u64> {
+    let floor = soft.saturating_add(1);
+    (target > floor).then(|| (target / 2).max(floor))
+}
+
+#[cfg(not(unix))]
+fn raise_fd_limit(_config: &Config) {}
 
 /// Loads configuration from `config_path`, runs the server, and reloads the
 /// runtime policy for new connections whenever a reload event is received.
@@ -42,6 +143,7 @@ where
     F: Future<Output = ()>,
 {
     let config = Config::load(&config_path)?;
+    raise_fd_limit(&config);
     let server = Server::bind(config).await?;
     run_bound_server_reloading_until_shutdown(server, config_path, shutdown, reloads).await
 }
@@ -294,8 +396,28 @@ pub fn init_console_logging(config: &Config) -> io::Result<LogGuard> {
         filter,
         writer,
         config.log_format,
-        config.uses_file_logging(),
+        !console_wants_color(config),
     )
+}
+
+/// Whether console log output should carry ANSI colour codes.
+///
+/// Only when every configured sink is an interactive terminal and the user has
+/// not opted out with `NO_COLOR` (<https://no-color.org>). Colour codes written
+/// to a pipe, a redirect or the journal are noise in the captured log, and one
+/// formatter feeds every sink, so a single non-terminal sink turns them off.
+fn console_wants_color(config: &Config) -> bool {
+    use std::io::IsTerminal;
+
+    if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+        return false;
+    }
+    !config.log_outputs.is_empty()
+        && config.log_outputs.iter().all(|output| match output {
+            LogOutput::Stdout => io::stdout().is_terminal(),
+            LogOutput::Stderr => io::stderr().is_terminal(),
+            LogOutput::File => false,
+        })
 }
 
 fn init_logging(
@@ -1369,7 +1491,7 @@ fn run_log_worker<W: Write>(
                         // left to note the failure itself; once per streak.
                         dropped.fetch_add(1, Ordering::Relaxed);
                         if !sink_failing {
-                            eprintln!("alighieri: log sink write failed: {e}");
+                            note_on_stderr(format_args!("log sink write failed: {e}"));
                             sink_failing = true;
                         }
                     }
@@ -1628,10 +1750,10 @@ impl Write for MultiLogWriter {
                 }
                 Err(e) => {
                     if !state.failing {
-                        eprintln!(
-                            "alighieri: log sink ({}) write failed: {e}",
+                        note_on_stderr(format_args!(
+                            "log sink ({}) write failed: {e}",
                             state.sink.name()
-                        );
+                        ));
                         state.failing = true;
                     }
                     last_error = Some(e);
@@ -1711,7 +1833,12 @@ struct RotatingFile {
     file: Option<File>,
     len: u64,
     pin_path: bool,
+    /// Set after a failed rotation: no further attempt before this instant.
+    retry_rotation_at: Option<Instant>,
 }
+
+/// Pause between rotation attempts after one fails.
+const ROTATION_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 impl RotatingFile {
     fn open(path: PathBuf, max_bytes: u64, keep: usize) -> io::Result<Self> {
@@ -1743,12 +1870,34 @@ impl RotatingFile {
             file: Some(file),
             len,
             pin_path,
+            retry_rotation_at: None,
         })
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         if self.should_rotate(buf.len() as u64) {
-            self.rotate()?;
+            if let Err(error) = self.rotate() {
+                // A failed rotation must not stop logging. Keep appending to
+                // the active file — over its size limit, but intact — and try
+                // again after a pause rather than on every record: each attempt
+                // costs several filesystem calls, and a persistent failure
+                // would otherwise repeat them for every log line.
+                self.retry_rotation_at = Some(Instant::now() + ROTATION_RETRY_BACKOFF);
+                note_on_stderr(format_args!(
+                    "log rotation of '{}' failed: {error}; still logging to it, retrying in {}s",
+                    self.path.display(),
+                    ROTATION_RETRY_BACKOFF.as_secs()
+                ));
+            } else {
+                self.retry_rotation_at = None;
+            }
+        }
+        if self.file.is_none() {
+            // Rotation closes the active handle before renaming (Windows
+            // cannot rename an open file); reopen it if rotation then failed.
+            let file = open_rotating_log_file(&self.path, self.pin_path)?;
+            self.len = file.metadata()?.len();
+            self.file = Some(file);
         }
         self.file_mut()?.write_all(buf)?;
         self.len = self.len.saturating_add(buf.len() as u64);
@@ -1760,20 +1909,40 @@ impl RotatingFile {
     }
 
     fn should_rotate(&self, incoming: u64) -> bool {
-        self.max_bytes > 0 && self.len > 0 && self.len.saturating_add(incoming) > self.max_bytes
+        self.max_bytes > 0
+            && self.len > 0
+            && self.len.saturating_add(incoming) > self.max_bytes
+            && self
+                .retry_rotation_at
+                .is_none_or(|retry_at| Instant::now() >= retry_at)
     }
 
     fn rotate(&mut self) -> io::Result<()> {
         if let Some(mut file) = self.file.take() {
-            file.flush()?;
-            file.sync_all()?;
+            // Best-effort: a failed flush or sync must not abandon the rotation
+            // with the handle already gone.
+            let _ = file.flush();
+            let _ = file.sync_all();
         }
 
         if self.keep == 0 {
             remove_if_exists(&self.path)?;
         } else {
-            remove_if_exists(&rotated_path(&self.path, self.keep))?;
-            for index in (1..self.keep).rev() {
+            // Shift generations up only as far as the first free slot, and
+            // delete the oldest only when every slot is taken. In the steady
+            // state this is the usual "drop the oldest, shift the rest". After
+            // a rotation that failed part-way it fills the gap that attempt
+            // left instead of deleting one more generation on every retry.
+            let free = (1..=self.keep)
+                .find(|&index| std::fs::symlink_metadata(rotated_path(&self.path, index)).is_err());
+            let top = match free {
+                Some(index) => index,
+                None => {
+                    remove_if_exists(&rotated_path(&self.path, self.keep))?;
+                    self.keep
+                }
+            };
+            for index in (1..top).rev() {
                 let from = rotated_path(&self.path, index);
                 let to = rotated_path(&self.path, index + 1);
                 rename_if_exists(&from, &to)?;
@@ -1850,6 +2019,17 @@ fn open_rotating_log_file(path: &Path, _pin_path: bool) -> io::Result<File> {
         file.set_permissions(perms)?;
     }
     Ok(file)
+}
+
+/// Best-effort note on stderr from the logging machinery itself.
+///
+/// Deliberately not `eprintln!`: that panics when stderr cannot be written,
+/// and stderr is often the very sink that just failed (the reader of a log
+/// pipe went away). In a release build a panic aborts the process, so a
+/// broken log pipe would take the whole server down. A note that cannot be
+/// delivered is dropped instead.
+fn note_on_stderr(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "alighieri: {message}");
 }
 
 fn rotated_path(path: &Path, index: usize) -> PathBuf {
@@ -2903,6 +3083,124 @@ mod tests {
             "first\n"
         );
         assert!(!rotated_path(&path, 3).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_budget_covers_the_default_connection_limit_with_room_to_spare() {
+        // Each relayed connection holds at least two descriptors, so the budget
+        // must clear twice `maxconnections` plus the process's own needs.
+        let cfg = Config::parse("internal: 127.0.0.1 port = 1080\n").unwrap();
+        let needed = fds_needed(cfg.max_connections);
+        assert!(needed > 2 * cfg.max_connections as u64);
+        assert!(needed <= FD_LIMIT_FLOOR);
+        assert_eq!(fds_needed(usize::MAX), u64::MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_limit_steps_down_past_the_needed_value_until_just_above_the_soft_limit() {
+        // launchd: soft 256, kernel maximum 10240, `needed` 12800. The steps
+        // must reach a value the kernel accepts instead of stopping at `needed`.
+        let mut target = 65_536;
+        let mut tried = vec![target];
+        while let Some(lower) = next_lower_fd_target(target, 256) {
+            target = lower;
+            tried.push(target);
+        }
+        assert!(tried.contains(&8192), "{tried:?}");
+        assert_eq!(tried.last(), Some(&257));
+        assert_eq!(next_lower_fd_target(257, 256), None);
+        assert_eq!(next_lower_fd_target(u64::MAX, u64::MAX), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raising_the_fd_limit_never_lowers_it_or_exceeds_the_hard_limit() {
+        let read = || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid, writable `rlimit`.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            limit
+        };
+        let before = read();
+        raise_fd_limit(&Config::parse("internal: 127.0.0.1 port = 1080\n").unwrap());
+        let after = read();
+        assert!(after.rlim_cur >= before.rlim_cur);
+        assert!(after.rlim_cur <= after.rlim_max);
+        assert_eq!(after.rlim_max, before.rlim_max);
+    }
+
+    #[test]
+    fn failed_rotation_keeps_logging_and_backs_off() {
+        // The oldest generation cannot be removed (it is a non-empty directory),
+        // so rotation fails. Logging must carry on in the active file rather
+        // than stop, and the failing rotation must not be retried per record.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alighieri.log");
+        let blocker = rotated_path(&path, 1);
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(blocker.join("keep"), b"x").unwrap();
+
+        let mut file = RotatingFile::open(path.clone(), 10, 1).unwrap();
+        file.write_all(b"first\n").unwrap();
+        file.write_all(b"second\n").unwrap(); // would rotate; rotation fails
+        file.write_all(b"third\n").unwrap();
+        file.flush().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "first\nsecond\nthird\n"
+        );
+        assert!(file.retry_rotation_at.is_some(), "rotation must back off");
+        assert!(blocker.join("keep").exists());
+
+        // Once the obstacle is gone and the pause has passed, rotation resumes.
+        std::fs::remove_dir_all(&blocker).unwrap();
+        file.retry_rotation_at = Some(Instant::now());
+        file.write_all(b"fourth\n").unwrap();
+        file.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&blocker).unwrap(),
+            "first\nsecond\nthird\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fourth\n");
+    }
+
+    #[test]
+    fn rotation_after_a_partial_failure_fills_the_gap_without_deleting_history() {
+        // An interrupted rotation leaves a free slot in the middle (here `.2`).
+        // The next rotation must shift into it, not delete the oldest file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alighieri.log");
+        std::fs::write(rotated_path(&path, 1), b"gen1\n").unwrap();
+        std::fs::write(rotated_path(&path, 3), b"gen3\n").unwrap();
+
+        let mut file = RotatingFile::open(path.clone(), 4, 3).unwrap();
+        file.write_all(b"one\n").unwrap();
+        file.write_all(b"two\n").unwrap();
+        file.flush().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        assert_eq!(
+            std::fs::read_to_string(rotated_path(&path, 1)).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rotated_path(&path, 2)).unwrap(),
+            "gen1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rotated_path(&path, 3)).unwrap(),
+            "gen3\n",
+            "the oldest generation must survive"
+        );
     }
 
     #[test]

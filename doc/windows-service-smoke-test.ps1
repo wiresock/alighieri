@@ -11,6 +11,7 @@ param(
     [string]$Alighieri = "alighieri",
     [string]$Config = "C:\ProgramData\Alighieri\alighieri.conf",
     [int]$StartTimeoutSeconds = 30,
+    [int]$StopTimeoutSeconds = 60,
     [switch]$SkipCleanup
 )
 
@@ -80,8 +81,21 @@ function Wait-ServiceState {
 
 function Stop-ServiceIfPresent {
     $service = Get-Service -Name "Alighieri" -ErrorAction SilentlyContinue
-    if ($service -and $service.Status -ne "Stopped") {
+    if (-not $service -or $service.Status -eq "Stopped") {
+        return
+    }
+    # Do not send a second stop while one is in progress: the service reports
+    # StopPending as soon as it accepts a stop, and the Service Control Manager
+    # then refuses further controls (error 1061), which would end this cleanup
+    # before the uninstall.
+    if ($service.Status -ne "StopPending") {
         Invoke-Alighieri @("service", "stop")
+    }
+    try {
+        Wait-ServiceState -Name "Alighieri" -State "Stopped" -TimeoutSeconds $StopTimeoutSeconds
+    } catch {
+        # `service uninstall` waits for a pending stop itself; let it report.
+        Write-Warning $_.Exception.Message
     }
 }
 

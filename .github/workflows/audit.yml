@@ -40,3 +40,7 @@ jobs:
       # as warnings without failing the build.
       - name: Audit dependencies
         run: cargo audit
+      # The bindings generator is a separate workspace with its own lockfile,
+      # which the root audit does not read.
+      - name: Audit the RDP bindings generator
+        run: cargo audit --file tools/rdp-bindings/Cargo.lock

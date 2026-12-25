@@ -532,6 +532,14 @@ pub fn address_allowed(ip: IpAddr, policy: &DnsPolicy) -> bool {
     // without this `::ffff:127.0.0.1` (or `::127.0.0.1`) would slip past a
     // `loopback` (or `private`, etc.) deny.
     let ip = canonical_ip(ip);
+    // The unspecified address (`0.0.0.0`, `::`) is refused whatever the policy
+    // says. It is not a routable destination, and the operating system treats a
+    // connect or send to it as one to the local host — so it would reach
+    // loopback-only services while matching neither a `to: 127.0.0.0/8` block
+    // rule nor the `loopback` category.
+    if ip.is_unspecified() {
+        return false;
+    }
     !policy
         .deny
         .iter()
@@ -1085,6 +1093,27 @@ mod tests {
         assert!(!address_allowed("127.0.0.1".parse().unwrap(), &deny));
         // A genuine public address (mapped or not) still passes.
         assert!(address_allowed("::ffff:8.8.8.8".parse().unwrap(), &deny));
+    }
+
+    #[test]
+    fn unspecified_address_is_refused_under_every_policy() {
+        // A connect to `0.0.0.0`/`::` lands on the local host, so it must not
+        // pass even with an empty deny list, nor with only `loopback` denied
+        // (which does not name it).
+        for deny in [
+            policy(DnsPreference::System, vec![]),
+            policy(DnsPreference::System, vec![DnsDenyCategory::Loopback]),
+        ] {
+            for ip in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+                assert!(
+                    !address_allowed(ip.parse().unwrap(), &deny),
+                    "{ip} must be refused"
+                );
+            }
+            // Its neighbours are ordinary addresses and stay policy-governed.
+            assert!(address_allowed("0.0.0.1".parse().unwrap(), &deny));
+            assert!(address_allowed("8.8.8.8".parse().unwrap(), &deny));
+        }
     }
 
     #[test]

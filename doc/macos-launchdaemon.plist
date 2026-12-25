@@ -19,5 +19,10 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>65536</integer>
+	</dict>
 </dict>
 </plist>
