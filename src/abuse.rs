@@ -243,11 +243,10 @@ pub struct AuthAttempt {
 }
 
 impl AuthAttempt {
-    /// Waits, first come first served, until this client occupies fewer than
-    /// `max` credential workers, and takes one. The caller sets `max` below the
-    /// number of workers the credential backend has (see `crate::auth`), so that
-    /// a flood of bogus logins from one client always leaves workers free for
-    /// everyone else's.
+    /// Waits, first come first served, until this client may occupy one more
+    /// worker of `pool`, and takes it. The per-client maximum is below the size
+    /// of the pool, so that a flood of bogus logins from one client always
+    /// leaves workers free for everyone else's.
     ///
     /// The permit belongs to the work, not to this attempt: a password hash
     /// cannot be interrupted, so after a timeout it keeps its worker and must
@@ -255,16 +254,13 @@ impl AuthAttempt {
     /// after another with checks that all time out.
     ///
     /// The caller bounds the wait (the handshake timeout).
-    pub async fn worker_permit(&self, max: usize) -> OwnedSemaphorePermit {
-        let workers = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            // `max` changes only when a reload switches the credential backend,
-            // which has workers of its own: count those afresh.
-            if state.auth_workers.max != max {
-                state.auth_workers = AuthWorkers::new(max);
-            }
-            state.auth_workers.permits.clone()
-        };
+    pub async fn worker_permit(&self, pool: WorkerPool) -> OwnedSemaphorePermit {
+        let workers = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .auth_workers
+            .of(pool);
         workers
             .acquire_owned()
             .await
@@ -307,23 +303,56 @@ impl Drop for AuthAttempt {
     }
 }
 
-/// The credential workers one client occupies.
-#[derive(Debug)]
+/// The workers a credential check runs on; one pool per backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPool {
+    /// Userlist password hashing.
+    Password,
+    /// `auth.command` processes.
+    Command,
+}
+
+impl WorkerPool {
+    const fn max_per_client(self) -> usize {
+        match self {
+            WorkerPool::Password => crate::auth::MAX_PASSWORD_VERIFICATIONS_PER_CLIENT,
+            WorkerPool::Command => crate::auth::MAX_AUTH_COMMANDS_PER_CLIENT,
+        }
+    }
+}
+
+/// The credential workers one client occupies, counted per pool. Around a
+/// reload that switches the backend, connections using either one coexist, so
+/// neither count may replace the other. Created on first use: most tracked
+/// clients never need a worker.
+#[derive(Debug, Default)]
 struct AuthWorkers {
-    max: usize,
-    permits: Arc<Semaphore>,
+    password: Option<Arc<Semaphore>>,
+    command: Option<Arc<Semaphore>>,
 }
 
 impl AuthWorkers {
-    fn new(max: usize) -> Self {
-        AuthWorkers {
-            max,
-            permits: Arc::new(Semaphore::new(max)),
-        }
+    fn of(&mut self, pool: WorkerPool) -> Arc<Semaphore> {
+        let workers = match pool {
+            WorkerPool::Password => &mut self.password,
+            WorkerPool::Command => &mut self.command,
+        };
+        workers
+            .get_or_insert_with(|| Arc::new(Semaphore::new(pool.max_per_client())))
+            .clone()
     }
 
     fn is_idle(&self) -> bool {
-        self.permits.available_permits() == self.max
+        [
+            (&self.password, WorkerPool::Password),
+            (&self.command, WorkerPool::Command),
+        ]
+        .into_iter()
+        .all(|(workers, pool)| {
+            workers
+                .as_ref()
+                .is_none_or(|workers| workers.available_permits() == pool.max_per_client())
+        })
     }
 }
 
@@ -367,7 +396,7 @@ impl ClientState {
             active_connections: 0,
             pending_auth: 0,
             auth_settled: Arc::new(Notify::new()),
-            auth_workers: AuthWorkers::new(0),
+            auth_workers: AuthWorkers::default(),
         }
     }
 }
@@ -484,10 +513,12 @@ fn prune_expired_clients(
     });
 }
 
-/// Evicts idle (no active connections) client states until the map holds at most
-/// `target` entries. Active states are never evicted — a live `ClientPermit`
-/// references them for connection accounting, and dropping one would split a
-/// client's concurrent-connection count across two states. Best-effort: if too
+/// Evicts idle client states (no active connections, no credential check still
+/// running) until the map holds at most `target` entries. Active states are
+/// never evicted — a live `ClientPermit` references them for connection
+/// accounting, and dropping one would split a client's concurrent-connection
+/// count across two states. Likewise a password hash can outlive its
+/// connection, and forgetting it would let the client start one too many. Best-effort: if too
 /// few states are idle the map may briefly exceed `target` (bounded by the live
 /// connection count), and evicting an idle debt-owing state yields its
 /// burst-evasion protection to the hard memory bound.
@@ -499,7 +530,11 @@ fn evict_idle_clients(clients: &mut HashMap<IpAddr, Arc<Mutex<ClientState>>>, ta
     let victims: Vec<IpAddr> = clients
         .iter()
         // A state we cannot lock is in active use, so treat it as not idle.
-        .filter(|(_, state)| state.try_lock().is_ok_and(|g| g.active_connections == 0))
+        .filter(|(_, state)| {
+            state.try_lock().is_ok_and(|g| {
+                g.active_connections == 0 && g.pending_auth == 0 && g.auth_workers.is_idle()
+            })
+        })
         .take(excess)
         .map(|(ip, _)| *ip)
         .collect();
@@ -676,23 +711,48 @@ mod tests {
     async fn work_that_outlives_a_timed_out_check_keeps_its_worker() {
         // A hash still running after its check timed out occupies a worker, so
         // it must keep counting against the client that started it — even once
-        // every connection of that client is gone.
+        // every connection of that client is gone and its state is swept, and
+        // even if the client uses the other backend's pool in between.
         let controls = AbuseControls::new(RateLimits::default());
         let permit = controls.admit(ip()).unwrap();
-        let attempt = controls.begin_auth_attempt(ip()).await.unwrap();
-        let running_hash = attempt.worker_permit(1).await;
-        attempt.failed();
+        let mut running = Vec::new();
+        for _ in 0..WorkerPool::Password.max_per_client() {
+            let attempt = controls.begin_auth_attempt(ip()).await.unwrap();
+            running.push(attempt.worker_permit(WorkerPool::Password).await);
+            attempt.failed();
+        }
         drop(permit);
+
+        // Force both ways a client's state can be dropped.
+        {
+            let mut clients = controls.clients.lock().unwrap();
+            let config = controls.config.read().unwrap().clone();
+            prune_expired_clients(&mut clients, &config, Instant::now());
+            evict_idle_clients(&mut clients, 0);
+            assert!(clients.contains_key(&ip()), "the running hashes pin it");
+        }
 
         let _permit = controls.admit(ip()).unwrap();
         let next = controls.begin_auth_attempt(ip()).await.unwrap();
-        let mut waiting = Box::pin(next.worker_permit(1));
+        assert!(
+            poll_once(Box::pin(next.worker_permit(WorkerPool::Command)))
+                .await
+                .is_some(),
+            "the other backend's pool is counted on its own"
+        );
+        let mut waiting = Box::pin(next.worker_permit(WorkerPool::Password));
         assert!(
             poll_once(waiting.as_mut()).await.is_none(),
-            "the running hash still counts"
+            "the running hashes still count"
         );
-        drop(running_hash);
+        running.pop();
         drop(waiting.await);
+    }
+
+    #[test]
+    fn one_client_never_fills_a_worker_pool() {
+        assert_eq!(WorkerPool::Password.max_per_client(), 3);
+        assert_eq!(WorkerPool::Command.max_per_client(), 16);
     }
 
     /// Polls `future` once, returning its output if it was ready.
@@ -711,9 +771,9 @@ mod tests {
         let controls = AbuseControls::new(RateLimits::default());
         let _permit = controls.admit(ip()).unwrap();
         let mut held = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..WorkerPool::Password.max_per_client() {
             let attempt = controls.begin_auth_attempt(ip()).await.unwrap();
-            let worker = attempt.worker_permit(3).await;
+            let worker = attempt.worker_permit(WorkerPool::Password).await;
             held.push((attempt, worker));
         }
 
@@ -723,16 +783,18 @@ mod tests {
             .await
             .expect("a reservation without a limit must not wait")
             .unwrap();
-        let mut waiting = Box::pin(attempt.worker_permit(3));
+        let mut waiting = Box::pin(attempt.worker_permit(WorkerPool::Password));
         assert!(poll_once(waiting.as_mut()).await.is_none());
 
         // Another client has workers of its own.
         let other: IpAddr = "127.0.0.2".parse().unwrap();
         let _other_permit = controls.admit(other).unwrap();
         let other_attempt = controls.begin_auth_attempt(other).await.unwrap();
-        assert!(poll_once(Box::pin(other_attempt.worker_permit(3)))
-            .await
-            .is_some());
+        assert!(
+            poll_once(Box::pin(other_attempt.worker_permit(WorkerPool::Password)))
+                .await
+                .is_some()
+        );
 
         held.pop();
         drop(waiting.await);

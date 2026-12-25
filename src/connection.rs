@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tracing::{debug, info, warn};
 
-use crate::abuse::AbuseControls;
+use crate::abuse::{AbuseControls, WorkerPool};
 use crate::acl::{ClientContext, Scope, SocksContext, Verdict};
 use crate::auth::{AuthOutcome, CommandAuth, UserDb};
 use crate::client_stream::ClientStream;
@@ -186,15 +186,15 @@ impl Connection {
             // behind this client's other checks: users sharing one address must
             // not be held up by each other's slow or bogus logins.
             let cache_ttl = self.config.auth_cache_ttl;
-            let (cached, max_workers) = match &self.command_auth {
+            let (cached, pool) = match &self.command_auth {
                 Some(cmd) => (
                     cmd.is_cached(&creds.username, &creds.password, cache_ttl),
-                    crate::auth::MAX_AUTH_COMMANDS_PER_CLIENT,
+                    WorkerPool::Command,
                 ),
                 None => (
                     self.users
                         .is_cached(&creds.username, &creds.password, cache_ttl),
-                    crate::auth::MAX_PASSWORD_VERIFICATIONS_PER_CLIENT,
+                    WorkerPool::Password,
                 ),
             };
             // Verify against the external command hook when configured, otherwise
@@ -207,7 +207,7 @@ impl Connection {
             let outcome = if cached {
                 AuthOutcome::Allowed
             } else if let Ok(worker) =
-                tokio::time::timeout_at(wait_deadline, attempt.worker_permit(max_workers)).await
+                tokio::time::timeout_at(wait_deadline, attempt.worker_permit(pool)).await
             {
                 match &self.command_auth {
                     Some(cmd) => {

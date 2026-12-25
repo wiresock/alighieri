@@ -1075,6 +1075,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hash_keeps_its_hold_after_the_check_is_abandoned() {
+        // `spawn_blocking` work cannot be cancelled: when a timeout drops the
+        // check, the hash runs on and still occupies its worker, so whatever
+        // counts that worker must live as long as the hash does.
+        let phc = format!(
+            "$argon2id$v=19$m=8192,t=32,p=1${}",
+            DUMMY_ARGON2_HASH.split("p=1$").nth(1).unwrap()
+        );
+        let encoded: String = "alice".bytes().map(|b| format!("{b:02x}")).collect();
+        let db = Arc::new(
+            UserDb::parse(&format!("{ARGON2_DIRECTIVE_PREFIX}{encoded}:{phc}\n")).unwrap(),
+        );
+
+        // Whether the hash had started when the check was dropped depends on
+        // scheduling (and on other tests sharing the workers), so try a few
+        // times; a hold tied to the future instead is released every time.
+        let mut outlived = false;
+        for _ in 0..50 {
+            let hold = Arc::new(());
+            let check = tokio::spawn({
+                let (db, hold) = (db.clone(), hold.clone());
+                async move { db.verify_async_holding("alice", "x", None, hold).await }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let finished = check.is_finished();
+            check.abort();
+            let _ = check.await;
+            if !finished && Arc::strong_count(&hold) == 2 {
+                outlived = true;
+                // And it is released once the hash ends.
+                for _ in 0..600 {
+                    if Arc::strong_count(&hold) == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert_eq!(Arc::strong_count(&hold), 1);
+                break;
+            }
+        }
+        assert!(outlived, "the hold must live as long as the hash");
+    }
+
+    #[tokio::test]
     async fn async_verify_does_not_cache_when_disabled() {
         let db = UserDb::parse("alice:s3cr3t").unwrap();
 
