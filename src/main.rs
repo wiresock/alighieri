@@ -1831,6 +1831,8 @@ fn userlist_usernames(text: &str) -> alighieri::errors::Result<Vec<String>> {
     // skip malformed plaintext lines or invalid Argon2 directives: lifecycle
     // tooling uses this non-interactive command as its startup preflight.
     UserDb::parse(text)?;
+    // `parse` ignores a leading byte-order mark; so must this listing.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut users = BTreeSet::new();
     for line in text.lines() {
         if let Some(username) = UserDb::entry_username(line) {
@@ -2041,7 +2043,9 @@ fn write_userlist_atomically(
 }
 
 /// Reads the userlist at `path` without following a symbolic link there, and
-/// only if it is a regular file.
+/// only if it is a regular file. A leading byte-order mark is dropped, as the
+/// server does when it loads the file: left in place it hides the first entry
+/// from the edit commands, so deleting that user would leave the password valid.
 fn read_userlist_no_follow(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
 
@@ -2054,6 +2058,9 @@ fn read_userlist_no_follow(path: &Path) -> std::io::Result<String> {
     }
     let mut text = String::new();
     file.read_to_string(&mut text)?;
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
     Ok(text)
 }
 
@@ -3506,6 +3513,38 @@ mod tests {
             userlist_usernames(&format!("bob:pw\n{hashed}\nbob:other\n# comment\n")).unwrap();
 
         assert_eq!(users, vec!["alice".to_string(), "bob".to_string()]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_user_from_edits() {
+        // The server ignores a leading byte-order mark, so the first entry can
+        // log in. The edit commands must see that same entry, or `user delete`
+        // reports the user as absent while the password keeps working.
+        let dir = tempfile::tempdir().unwrap();
+        let userlist = dir.path().join("users");
+        let text = "\u{feff}alice:old\nbob:pw\n";
+
+        assert_eq!(userlist_usernames(text).unwrap(), vec!["alice", "bob"]);
+
+        std::fs::write(&userlist, text).unwrap();
+        assert_eq!(
+            upsert_userlist_entry(
+                &userlist,
+                "alice",
+                "alice:new",
+                UserlistCreationPolicy::Private,
+            )
+            .unwrap(),
+            UpsertOutcome::Updated
+        );
+        assert_eq!(
+            std::fs::read_to_string(&userlist).unwrap(),
+            "alice:new\nbob:pw\n"
+        );
+
+        std::fs::write(&userlist, text).unwrap();
+        assert!(delete_userlist_entry(&userlist, "alice").unwrap());
+        assert_eq!(std::fs::read_to_string(&userlist).unwrap(), "bob:pw\n");
     }
 
     #[test]

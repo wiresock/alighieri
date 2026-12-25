@@ -495,7 +495,7 @@ socks pass "allow-default" {
 | `egress`           | `direct`        | Outbound transport: `direct`, or optional Windows `rdp` for TCP CONNECT (restart-only) |
 | `external`         | `0.0.0.0`       | Source address for direct outbound connections; RDP mode requires an unspecified address |
 | `proxyprotocol`    | —               | Trusted upstream CIDR(s) allowed to send a PROXY protocol (v1/v2) header; the real client address then drives rules/limits/logs. Unset disables it |
-| `socksmethod`      | `none`          | Offered auth methods (`none`, `username`). Dante's `clientmethod` is read only when `socksmethod` is absent |
+| `socksmethod`      | `none`          | Offered auth methods (`none`, `username`). Dante's `clientmethod` is used only when `socksmethod` is absent; a `clientmethod` that requires credentials next to a `socksmethod` that allows `none` is an error |
 | `userlist`         | —               | Path to `username:password-or-hash` file             |
 | `auth.command`     | —               | External verifier program; runs per credential (username/password on stdin, exit 0 = allow) instead of the userlist |
 | `auth.cachettl`    | `300`           | Reuse successful credential checks for this many seconds (`0` disables) |

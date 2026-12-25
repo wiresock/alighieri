@@ -723,24 +723,22 @@ fn check_output_overwrite(output_path: &Path, state: &WizardState) -> Result<(),
     Ok(())
 }
 
-/// The output path does not exist as written. That is only proof that nothing
-/// will be overwritten if its directory exists: the write path creates missing
-/// directories, and once `missing/` exists, `missing/../notes.txt` names a file
-/// this check never saw. Refuse a `..` that climbs out of a directory which
-/// is not there yet.
+/// The output path does not exist as written. That does not prove that nothing
+/// will be overwritten: the write path creates missing directories, and once
+/// `missing/` exists, `missing/../notes.txt` names a file this check never saw.
+/// Refuse a `..` that climbs out of a directory which is not there yet; a `..`
+/// through existing directories (`../new/proxy.conf`) is fine.
 fn check_new_output_path(output_path: &Path) -> Result<(), String> {
-    let climbs = output_path
-        .components()
-        .any(|component| component == Component::ParentDir);
-    let parent_exists = output_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .is_none_or(|parent| parent.is_dir());
-    if climbs && !parent_exists {
-        return Err(format!(
-            "refusing to write {}: the path uses '..' through a directory that does not exist, so what it would replace cannot be checked. Enter the output path without '..'.",
-            output_path.display()
-        ));
+    let mut prefix = PathBuf::new();
+    for component in output_path.components() {
+        if component == Component::ParentDir && !prefix.as_os_str().is_empty() && !prefix.is_dir() {
+            return Err(format!(
+                "refusing to write {}: '..' follows {}, which is not an existing directory, so what the path would replace cannot be checked. Enter the output path without that '..'.",
+                output_path.display(),
+                prefix.display()
+            ));
+        }
+        prefix.push(component);
     }
     Ok(())
 }
@@ -2512,18 +2510,24 @@ fn load_import_prefill(path: &Path, output_path: &Path) -> Result<ImportPrefill,
                 .into(),
         );
     }
+    // Pin only what the form took from the configuration. A path the form does
+    // not show (a userlist next to `socksmethod: none`) leaves the wizard's own
+    // default in the field, and that default must keep following the output.
+    let pinned = PinnedPaths {
+        userlist: original.userlist.is_some() && form.userlist_path == original.userlist,
+        log_file: original.log_file.is_some() && form.log_file == original.log_file,
+    };
     Ok(ImportPrefill {
         form,
         warnings,
         source: path.to_path_buf(),
-        pinned: PinnedPaths {
-            userlist: original.userlist.is_some(),
-            log_file: original.log_file.is_some(),
-        },
+        pinned,
     })
 }
 
 fn config_text_has_include_directive(text: &str) -> bool {
+    // The loader ignores a leading byte-order mark; so must this scan.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.lines().any(|line| {
         let uncommented = line.split_once('#').map_or(line, |(before, _)| before);
         uncommented
@@ -2947,11 +2951,12 @@ fn write_config_atomically(path: &Path, contents: &[u8]) -> std::io::Result<Writ
     }
     drop(file);
     // An empty file has nothing to keep, and backing it up would replace an
-    // earlier backup with nothing.
-    let worth_backing_up = existed
-        && std::fs::symlink_metadata(path)
-            .map(|metadata| metadata.len() > 0)
-            .unwrap_or(true);
+    // earlier backup with nothing. Only a regular file counts: a symlink also
+    // reports length 0 on Windows, and it must reach the backup step, which
+    // refuses it.
+    let is_empty_file = std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() == 0);
+    let worth_backing_up = existed && !is_empty_file;
     let backup_path = if worth_backing_up {
         match create_config_backup(path) {
             Ok(backup) => Some(backup),
@@ -6542,7 +6547,8 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
         let fragments = dir.path().join("conf.d");
         std::fs::create_dir(&fragments).unwrap();
         let path = dir.path().join("alighieri.conf");
-        std::fs::write(&path, "include: conf.d/*.conf\n").unwrap();
+        // With a byte-order mark, which the loader accepts.
+        std::fs::write(&path, "\u{feff}include: conf.d/*.conf\n").unwrap();
         let mut original = wizard_form_from_fields(&HashMap::new(), Path::new("out.conf")).unwrap();
         // Import extraction renders single-host CIDRs in canonical `/32` form.
         original.trusted_client = "127.0.0.1/32".into();
@@ -8047,9 +8053,7 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
 
         assert_eq!(response.status, 409, "{}", response.body);
         assert!(
-            response
-                .body
-                .contains("through a directory that does not exist"),
+            response.body.contains("which is not an existing directory"),
             "{}",
             response.body
         );
@@ -8064,8 +8068,15 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
         let response = respond(&generate_to(&through_present), &state);
         assert_eq!(response.status, 409);
         assert!(response.body.contains("refusing to overwrite"));
-        let fresh = dir.path().join("present").join("..").join("fresh.conf");
+        // New directories after the `..` are created as usual.
+        let fresh = dir
+            .path()
+            .join("present")
+            .join("..")
+            .join("created")
+            .join("fresh.conf");
         assert_eq!(respond(&generate_to(&fresh), &state).status, 200);
+        assert!(dir.path().join("created").join("fresh.conf").is_file());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), original);
     }
 
@@ -8457,6 +8468,19 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
         )
         .unwrap();
         let prefill = load_import_prefill(&source, Path::new("verifier.conf")).unwrap();
+        assert_eq!(prefill.pinned, PinnedPaths::default());
+
+        // A userlist the form does not use is not pinned either.
+        let unused = dir.path().join("unused.conf");
+        std::fs::write(
+            &unused,
+            "internal: 127.0.0.1 port = 1080\n\
+             socksmethod: none\n\
+             userlist: /srv/other/users\n",
+        )
+        .unwrap();
+        let prefill = load_import_prefill(&unused, Path::new("unused.conf")).unwrap();
+        assert_eq!(prefill.form.userlist_path, None);
         assert_eq!(prefill.pinned, PinnedPaths::default());
 
         let explicit = dir.path().join("explicit.conf");

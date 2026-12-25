@@ -774,7 +774,20 @@ impl Builder {
             .internal
             .ok_or_else(|| Error::Config("missing required setting: internal".into()))?;
         // `socksmethod` decides whenever it is given; `clientmethod` is only a
-        // fallback spelling for it.
+        // fallback spelling for it. The one combination that must not pass
+        // silently is a `clientmethod` that demands credentials next to a
+        // `socksmethod` that does not: ignoring it would admit clients the
+        // file asks to authenticate.
+        if let (Some(socks), Some(client)) = (&self.socks_methods, &self.client_methods) {
+            if socks.contains(&AuthKind::None) && !client.contains(&AuthKind::None) {
+                return Err(Error::Config(
+                    "'clientmethod' requires authentication but 'socksmethod' allows 'none', \
+                     and only 'socksmethod' takes effect; set 'socksmethod: username' to \
+                     require credentials, or remove 'clientmethod'"
+                        .into(),
+                ));
+            }
+        }
         let socks_methods = self
             .socks_methods
             .or(self.client_methods)
@@ -3008,6 +3021,22 @@ socks pass {
             ))
             .unwrap();
             assert_eq!(cfg.socks_methods, vec![AuthKind::Username], "{text}");
+        }
+        // The reverse pair asks for credentials and would not get them, so it
+        // is refused, in either order, rather than loaded without a word.
+        for text in [
+            "socksmethod: none\nclientmethod: username",
+            "clientmethod: username\nsocksmethod: none",
+            "socksmethod: username none\nclientmethod: username",
+        ] {
+            let err = Config::parse(&format!(
+                "internal: 0.0.0.0 port = 1080\nuserlist: /nonexistent\n{text}"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("requires authentication"),
+                "{text}: {err}"
+            );
         }
         // `clientmethod` alone still works as a spelling of `socksmethod`.
         let cfg = Config::parse("internal: 0.0.0.0 port = 1080\nclientmethod: none").unwrap();

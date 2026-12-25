@@ -2284,12 +2284,16 @@ mod tests {
         let file = parent.path().join("alighieri.conf");
         std::fs::write(&file, b"# config").unwrap();
 
-        let secured = secure_path_acl(&file);
+        // Opened first: the DACL about to be applied denies a non-elevated
+        // caller a new handle (`CreateFileW` always asks for `SYNCHRONIZE`).
         const READ_CONTROL: u32 = 0x0002_0000;
-        let owner = std::fs::OpenOptions::new()
+        let handle = std::fs::OpenOptions::new()
             .access_mode(READ_CONTROL)
             .open(&file)
-            .and_then(|handle| read_owner(handle.as_raw_handle() as _));
+            .unwrap();
+        let secured = secure_path_acl(&file);
+        let owner = read_owner(handle.as_raw_handle() as _);
+        drop(handle);
         // Restore access before asserting so the temp dir is always removable.
         reset_dacl_for_cleanup(&file);
 

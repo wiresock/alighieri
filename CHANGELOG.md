@@ -32,7 +32,7 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - **`clientmethod: none` after `socksmethod: username` switched authentication
   off**, because both set the same list and the later line won. This is the
   usual pair in a configuration migrated from Dante. `socksmethod` now decides
-  in either order; `clientmethod` is read only when `socksmethod` is absent.
+  in either order; `clientmethod` is used only when `socksmethod` is absent.
 - **Argon2 cost parameters in the userlist are bounded** (at most 1 GiB of
   memory, 64 iterations, 16 lanes). A hash with extreme parameters could make a
   single login attempt exhaust memory.
@@ -136,6 +136,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
     second `from:` replaced the first);
   - `method`, `command` or `protocol` in a `client` rule (they were ignored,
     so the rule matched more than written);
+  - `clientmethod: username` next to a `socksmethod` that allows `none` (only
+    one of the two can take effect, and `socksmethod` does);
   - a `#` in the middle of a value, such as `logfile: /var/log/a#1.log`
     (everything after it was dropped as a comment); a comment must start the
     line or follow whitespace;

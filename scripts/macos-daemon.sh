@@ -129,13 +129,24 @@ wait_for_job_unload() {
   done
 }
 
+# Ask launchd to unload the job. Succeeds when the request was accepted, which
+# includes exit status 36 (EINPROGRESS, "Operation now in progress"): bootout
+# can report that for a job that is still draining connections. The unload goes
+# on in the background, so the caller must wait for it like after a success;
+# treating it as a failure would leave the service down once it completes.
+request_job_unload() {
+  local rc=0
+  "$LAUNCHCTL_BIN" bootout "system/${PLIST_LABEL}" || rc=$?
+  (( rc == 0 || rc == 36 ))
+}
+
 # Confirm the LaunchDaemon is not loaded before replacing files. A loaded job
 # whose bootout fails, or an unreadable job state, aborts without publication.
 unload_job_before_replace() {
   local out="" rc=0
   out="$("$LAUNCHCTL_BIN" print "system/${PLIST_LABEL}" 2>&1)" || rc=$?
   if (( rc == 0 )); then
-    "$LAUNCHCTL_BIN" bootout "system/${PLIST_LABEL}" \
+    request_job_unload \
       || fail "failed to unload ${PLIST_LABEL}; refusing to replace files"
     out="$(wait_for_job_unload)" \
       || fail "${PLIST_LABEL} is still loaded after bootout; refusing to replace files"
@@ -1217,9 +1228,9 @@ start_daemon() {
     assert_no_incomplete_recovery
     require_daemon_identity
     # A failed bootout normally means the job was not loaded; that is not an
-    # error here. After a successful one, wait for launchd to finish removing
+    # error here. After an accepted one, wait for launchd to finish removing
     # the job, or the bootstrap below fails with "service already loaded".
-    if "$LAUNCHCTL_BIN" bootout "system/${PLIST_LABEL}"; then
+    if request_job_unload; then
       wait_for_job_unload >/dev/null \
         || fail "${PLIST_LABEL} is still loaded after bootout; not bootstrapping"
     fi
@@ -1453,6 +1464,10 @@ case "$cmd" in
     if [ "$state" = loaded ]; then
       if [ -n "${ALIGHIERI_LAUNCHCTL_SLOW_BOOTOUT:-}" ]; then
         echo "unloading ${ALIGHIERI_LAUNCHCTL_SLOW_BOOTOUT}" >"$state_file"
+        if [ -n "${ALIGHIERI_LAUNCHCTL_BOOTOUT_IN_PROGRESS:-}" ]; then
+          echo "Boot-out failed: 36: Operation now in progress" >&2
+          exit 36
+        fi
       else
         echo absent >"$state_file"
       fi
@@ -2605,6 +2620,21 @@ EOF
   install_tree "$root" "$tmp/dummy-bin" "$tmp/dummy.conf" 1
   [[ "$(launchctl_verbs)" == "print bootout print print print print bootstrap " ]] \
     || fail "install must poll until the job is gone: $(launchctl_verbs)"
+
+  # bootout itself may answer 36 (EINPROGRESS) for a job that is still exiting.
+  # The unload was accepted, so both paths must wait and carry on all the same.
+  ALIGHIERI_LAUNCHCTL_BOOTOUT_IN_PROGRESS=1
+  export ALIGHIERI_LAUNCHCTL_BOOTOUT_IN_PROGRESS
+  mark_job_loaded
+  : >"$ALIGHIERI_LAUNCHCTL_LOG"
+  start_daemon 2>/dev/null
+  [[ "$(launchctl_verbs)" == "bootout print print print print bootstrap " ]] \
+    || fail "start must wait out a bootout in progress: $(launchctl_verbs)"
+  : >"$ALIGHIERI_LAUNCHCTL_LOG"
+  install_tree "$root" "$tmp/dummy-bin" "$tmp/dummy.conf" 1 2>/dev/null
+  [[ "$(launchctl_verbs)" == "print bootout print print print print bootstrap " ]] \
+    || fail "install must wait out a bootout in progress: $(launchctl_verbs)"
+  unset ALIGHIERI_LAUNCHCTL_BOOTOUT_IN_PROGRESS
 
   # A job that outlives the bounded wait stops both paths before they touch
   # the live files or bootstrap.
