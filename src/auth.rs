@@ -1274,7 +1274,49 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_killed_verifier_keeps_its_hold_until_it_is_reaped() {
+    async fn slots_are_released_only_once_the_killed_verifier_is_gone() {
+        // Records, at the moment the slots are released, whether the process
+        // they count still exists (a zombie does: it has not been reaped).
+        struct Slots {
+            pid: libc::pid_t,
+            gone: std::sync::mpsc::Sender<bool>,
+        }
+        impl Drop for Slots {
+            fn drop(&mut self) {
+                // SAFETY: signal 0 only checks that the process exists.
+                let gone = unsafe { libc::kill(self.pid, 0) } != 0;
+                let _ = self.gone.send(gone);
+            }
+        }
+
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as libc::pid_t;
+        let (gone, released) = std::sync::mpsc::channel();
+        drop(ChildReaper::new(child, Slots { pid, gone }));
+
+        let gone = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(gone) = released.try_recv() {
+                    break gone;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the slots must be released");
+        assert!(
+            gone,
+            "the slots were released before the process was reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_verifier_keeps_the_callers_hold() {
         let auth = CommandAuth::new(&[
             "/bin/sh".to_string(),
             "-c".to_string(),
@@ -1293,7 +1335,8 @@ mod tests {
             .await;
         assert_eq!(outcome, AuthOutcome::TimedOut);
         // The reaping task shares this single-threaded runtime and has not run
-        // yet, so the killed process is still accounted for.
+        // yet, so the killed process is still accounted for. (That the slots
+        // then outlast the process is the previous test's subject.)
         assert_eq!(Arc::strong_count(&hold), 2);
         tokio::time::timeout(Duration::from_secs(10), async {
             while Arc::strong_count(&hold) > 1 {
