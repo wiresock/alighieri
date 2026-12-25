@@ -1954,19 +1954,19 @@ impl AgentOperations {
         }
     }
 
-    /// Returns the next finished operation. Aborted tasks are reaped here
-    /// without being reported: they carry no stream ID and their streams were
-    /// already retired. `None` means the set is drained.
+    /// Waits for the next task to end and returns its result. `None` means
+    /// there is nothing to act on: an aborted task was reaped (it carries no
+    /// stream ID, and its stream was already retired), or the set is drained.
+    /// It does not wait on past an aborted task, because the driver pauses
+    /// frame intake on [`Self::unreaped`] and must look at it again.
     async fn join_next(&mut self) -> Option<Result<AgentOperation, JoinError>> {
-        loop {
-            match self.tasks.join_next().await? {
-                Ok(operation) => {
-                    self.live.remove(&operation.stream_id());
-                    return Some(Ok(operation));
-                }
-                Err(error) if error.is_cancelled() => {}
-                Err(error) => return Some(Err(error)),
+        match self.tasks.join_next().await? {
+            Ok(operation) => {
+                self.live.remove(&operation.stream_id());
+                Some(Ok(operation))
             }
+            Err(error) if error.is_cancelled() => None,
+            Err(error) => Some(Err(error)),
         }
     }
 
@@ -2070,7 +2070,8 @@ async fn drive_agent(
             // above. Admission caps live operations at max_streams; pausing
             // frame intake while as many cancelled ones await reaping caps the
             // set at twice that, however fast a peer sends OPEN and CLOSE.
-            // The pause is brief: an aborted task finishes on its next poll.
+            // The pause is brief: an aborted task finishes on its next poll, and
+            // reaping it returns to this guard.
             Some(frame) = frames.recv(), if operations.unreaped() < limits.max_streams as usize => {
                 if let Err(error) = session_operation(handle_agent_frame(
                     frame,
@@ -4261,13 +4262,15 @@ mod tests {
     /// Every remaining operation must have been cancelled: the driver reaps
     /// aborted tasks without a result and without failing the session.
     async fn reap_cancelled(operations: &mut AgentOperations) {
-        let reaped = tokio::time::timeout(Duration::from_secs(1), operations.join_next())
-            .await
-            .expect("aborted operations must be reaped promptly");
-        assert!(
-            reaped.is_none(),
-            "a cancelled operation must not report a result"
-        );
+        while !operations.is_empty() {
+            let reaped = tokio::time::timeout(Duration::from_secs(1), operations.join_next())
+                .await
+                .expect("aborted operations must be reaped promptly");
+            assert!(
+                reaped.is_none(),
+                "a cancelled operation must not report a result"
+            );
+        }
         assert!(operations.is_empty());
         assert_eq!(operations.unreaped(), 0);
     }
@@ -4742,6 +4745,25 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn reaping_a_cancelled_operation_does_not_wait_for_a_live_one() {
+        // The driver pauses frame intake while too many cancelled operations
+        // await reaping, and looks again after each `join_next`. If that call
+        // went on to wait for a live operation, intake would stay paused until
+        // something else woke the driver: up to 15 s, the keepalive interval.
+        let mut operations = AgentOperations::new();
+        operations.spawn(1, std::future::pending());
+        operations.spawn(3, std::future::pending());
+        operations.cancel(3);
+        assert_eq!((operations.live(), operations.unreaped()), (1, 1));
+
+        let reaped = tokio::time::timeout(Duration::from_secs(5), operations.join_next())
+            .await
+            .expect("reaping must return although an operation is still live");
+        assert!(reaped.is_none(), "a cancelled operation has no result");
+        assert_eq!((operations.live(), operations.unreaped()), (1, 0));
     }
 
     #[tokio::test]
