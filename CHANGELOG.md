@@ -55,7 +55,11 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   standard user who created the directory first stayed its owner and could
   rewrite the ACL, edit the configuration or userlist, and so run code as the
   service account. Installation now fails unless every hardened path is owned
-  by Administrators, SYSTEM or the installing account.
+  by Administrators, SYSTEM or the installing account. Known limit: a data
+  directory that already exists is still adopted and re-secured in place, and
+  Windows does not revoke handles that were opened before its owner and ACL
+  changed. If a standard user may have created the directory before the first
+  install, remove or rename it and let the installer create it.
 - **Windows service control handler use-after-free.** A control delivered after
   the first stop request (a second stop, or a reload queued behind it) ran on
   freed memory. The handler no longer owns any state.
@@ -100,7 +104,11 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   soon as the client cancels it. Previously cancelled requests to a
   slow-resolving name or unreachable address kept their agent slots for up to
   30 seconds, and enough of them (128) made unrelated connections fail. Requires the updated
-  `alighieri-rdp-agent.exe` on the remote machine.
+  `alighieri-rdp-agent.exe` on the remote machine. Known limit: an operating
+  system name lookup that has already started cannot be interrupted and keeps
+  one of the agent's 128 DNS worker slots until it returns, so a resolver that
+  hangs can still delay other hostname lookups. Connections to IP addresses
+  and to names that are already resolved are not affected.
 - RDP transport: `dns.tryall` now tries the remaining resolved addresses after
   one of them times out, as direct egress does.
 - RDP transport: a request arriving at the stream limit while a cancelled
@@ -109,7 +117,9 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   with a wait hint that covers `shutdown.draintimeout`, so the Service Control
   Manager no longer treats a long drain as a hang or delivers further controls.
 - Windows service: when the server failed on its own, the service thread never
-  finished, so the last log records were not flushed.
+  finished, so the last log records were not flushed. The thread now finishes.
+  The flush still runs after the service reports `STOPPED`, so it can race the
+  process exit and the very last records may occasionally be lost.
 - Configuration wizard: an IPv6 listen address or trusted range produced a
   configuration whose IPv4-only rules denied every IPv6 client; these are now
   rejected with an explanation (use `0.0.0.0`, or add IPv6 rules by hand). Userlist and log paths from an imported configuration are no

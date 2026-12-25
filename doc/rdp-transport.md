@@ -432,6 +432,14 @@ release archive matching A's architecture. Machine B needs only
 matching B's x86-64 or ARM64 architecture, started inside the intended
 interactive RDP session.
 
+When upgrading, replace `alighieri-rdp-agent.exe` on machine B before, or
+together with, the binaries on machine A. The wire format is unchanged, so mixed
+releases interoperate, but an agent from 0.9.0 or earlier keeps every cancelled
+resolve or connect counted against its stream limit until that operation ends on
+its own. A newer proxy with `dns.tryall` enabled dials each remaining candidate
+after a local connect timeout, so against such an agent a single request can
+occupy several agent slots instead of one.
+
 A Windows release containing this feature carries:
 
 ```text
