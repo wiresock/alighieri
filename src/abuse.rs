@@ -30,14 +30,6 @@ const PRUNE_EVERY_N_ADMISSIONS: u64 = 64;
 /// 10 MB at ~150 bytes per entry, plus the active set).
 const MAX_TRACKED_CLIENTS: usize = 65_536;
 
-/// Most credential checks one client may have in flight at once; further ones
-/// wait their turn. Password verification is deliberately expensive and runs in
-/// a small global pool, so without a per-client bound a single source flooding
-/// bogus logins fills that pool's queue and every other client's login waits
-/// behind it. Legitimate bursts are only queued, and verified credentials are
-/// cached, so the bound is invisible in normal use.
-const MAX_PENDING_AUTH_PER_CLIENT: u64 = 8;
-
 #[derive(Debug)]
 pub struct AbuseControls {
     config: RwLock<RateLimits>,
@@ -162,19 +154,21 @@ impl AbuseControls {
     /// all of them, and would then get one guess per connection however low
     /// the limit is. So each check is reserved here first. A client may have at
     /// most as many checks in flight as it has failures left in the window (and
-    /// never more than [`MAX_PENDING_AUTH_PER_CLIENT`]); further checks wait
-    /// their turn rather than fail, so a burst of connections with *correct*
+    /// never more than `max_in_flight`); further checks wait their turn rather
+    /// than fail, so a burst of connections with *correct*
     /// credentials is only queued. The caller settles the reservation with
     /// [`AuthAttempt::failed`] or [`AuthAttempt::succeeded`].
     ///
-    /// The fixed cap applies even with no limit configured. It keeps one client
-    /// from filling the global password-verification queue, where a flood of
-    /// bogus logins would otherwise delay everyone else's.
+    /// `max_in_flight` applies even with no limit configured. The caller sets it
+    /// below the number of workers the credential backend has (see
+    /// `crate::auth`), so that a flood of bogus logins from one client always
+    /// leaves workers free for everyone else's.
     ///
     /// The caller bounds the wait (the handshake timeout).
     pub async fn begin_auth_attempt(
         self: &Arc<Self>,
         ip: IpAddr,
+        max_in_flight: u64,
     ) -> Result<AuthAttempt, DenialReason> {
         loop {
             let settled = {
@@ -188,7 +182,7 @@ impl AbuseControls {
                 let state = checkout_state(&self.admissions, &mut clients, ip, &config, now);
                 drop(clients);
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                let mut allowed = MAX_PENDING_AUTH_PER_CLIENT;
+                let mut allowed = max_in_flight;
                 if let Some(limit) = config.auth_failure_rate.as_ref() {
                     reset_if_expired(&mut guard.auth_failures, limit, now);
                     let remaining = limit.limit.saturating_sub(guard.auth_failures.count);
@@ -497,6 +491,9 @@ fn window_is_prunable(window: &Window, limit: Option<&RateLimit>, now: Instant) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In-flight cap for tests that are not about the backend's real one.
+    const TEST_CAP: u64 = 8;
     use std::time::Duration;
 
     fn ip() -> IpAddr {
@@ -554,7 +551,7 @@ mod tests {
         let mut evaluated = 0;
         let mut rejected = 0;
         for _ in &permits {
-            match controls.begin_auth_attempt(ip()).await {
+            match controls.begin_auth_attempt(ip(), TEST_CAP).await {
                 Ok(attempt) => {
                     evaluated += 1;
                     attempt.failed();
@@ -574,12 +571,12 @@ mod tests {
         // credentials on the first two free the slots and let it through.
         let controls = auth_limit(2);
         let _permit = controls.admit(ip()).unwrap();
-        let first = controls.begin_auth_attempt(ip()).await.unwrap();
-        let second = controls.begin_auth_attempt(ip()).await.unwrap();
+        let first = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
+        let second = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
 
         let waiting = tokio::spawn({
             let controls = controls.clone();
-            async move { controls.begin_auth_attempt(ip()).await }
+            async move { controls.begin_auth_attempt(ip(), TEST_CAP).await }
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished(), "third check must wait for a slot");
@@ -599,12 +596,12 @@ mod tests {
         // the limit is reached and every waiter is turned away unevaluated.
         let controls = auth_limit(2);
         let _permit = controls.admit(ip()).unwrap();
-        let first = controls.begin_auth_attempt(ip()).await.unwrap();
-        let second = controls.begin_auth_attempt(ip()).await.unwrap();
+        let first = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
+        let second = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
         let waiters: Vec<_> = (0..2)
             .map(|_| {
                 let controls = controls.clone();
-                tokio::spawn(async move { controls.begin_auth_attempt(ip()).await })
+                tokio::spawn(async move { controls.begin_auth_attempt(ip(), TEST_CAP).await })
             })
             .collect();
         tokio::task::yield_now().await;
@@ -624,26 +621,26 @@ mod tests {
     async fn abandoned_check_releases_its_slot_without_counting_as_a_failure() {
         let controls = auth_limit(1);
         let _permit = controls.admit(ip()).unwrap();
-        let abandoned = controls.begin_auth_attempt(ip()).await.unwrap();
+        let abandoned = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
         drop(abandoned); // connection dropped before a verdict
-        let next = controls.begin_auth_attempt(ip()).await.unwrap();
+        let next = controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap();
         next.succeeded();
     }
 
     #[tokio::test]
     async fn in_flight_checks_are_capped_per_client_without_a_configured_limit() {
-        // No `authfailurerate`: the fixed per-client cap still applies, so one
+        // No `authfailurerate`: the per-client cap still applies, so one
         // source cannot occupy the whole verification queue, while another
         // client is unaffected.
         let controls = AbuseControls::new(RateLimits::default());
         let _permit = controls.admit(ip()).unwrap();
         let mut held = Vec::new();
-        for _ in 0..MAX_PENDING_AUTH_PER_CLIENT {
-            held.push(controls.begin_auth_attempt(ip()).await.unwrap());
+        for _ in 0..TEST_CAP {
+            held.push(controls.begin_auth_attempt(ip(), TEST_CAP).await.unwrap());
         }
         let waiting = tokio::spawn({
             let controls = controls.clone();
-            async move { controls.begin_auth_attempt(ip()).await }
+            async move { controls.begin_auth_attempt(ip(), TEST_CAP).await }
         });
         tokio::task::yield_now().await;
         assert!(
@@ -654,7 +651,7 @@ mod tests {
         let other: IpAddr = "127.0.0.2".parse().unwrap();
         let _other_permit = controls.admit(other).unwrap();
         controls
-            .begin_auth_attempt(other)
+            .begin_auth_attempt(other, TEST_CAP)
             .await
             .unwrap()
             .succeeded();

@@ -207,9 +207,10 @@ configuration *generation*, not remote administration:
 - it saves once: after a successful save every further request is refused and
   the process exits;
 - it replaces an existing file only when that file is the path the wizard was
-  started for or is recognisably an Alighieri configuration; it refuses to
-  overwrite anything else and asks for another path. The replaced file is kept
-  as `<name>.bak`, which replaces any earlier `<name>.bak`;
+  started for, is recognisably an Alighieri configuration, or is empty; it
+  refuses to overwrite anything else and asks for another path. The replaced
+  file, unless empty, is kept as `<name>.bak`, which replaces any earlier
+  `<name>.bak`;
 - it never exposes runtime control, credential browsing, or service management.
 
 Three built-in templates seed the form:
@@ -527,7 +528,7 @@ socks pass "allow-default" {
 | `tls.acme.cache`   | —               | Directory persisting the ACME account and certificates |
 | `tls.acme.staging` | `off`           | Use Let's Encrypt staging (testing; untrusted certs) |
 | `ratelimit.connectionrate` | —        | Per-client TCP accepts as `COUNT/WINDOW_SECONDS`     |
-| `ratelimit.authfailurerate` | —       | Per-client auth failures as `COUNT/WINDOW_SECONDS`. Enforced across parallel connections; independently, a client address has at most 8 credential checks in progress at once |
+| `ratelimit.authfailurerate` | —       | Per-client auth failures as `COUNT/WINDOW_SECONDS`. Enforced across parallel connections; independently, a client address has at most 3 userlist password checks (or 16 `auth.command` runs) in progress at once, and further ones wait |
 | `ratelimit.concurrentconnections` | —  | Per-client concurrent accepted TCP connections       |
 | `ratelimit.byterate` | —             | Per-client bandwidth **throttle** (both directions) as `BYTES/WINDOW_SECONDS`: TCP is shaped (slowed), UDP policed (excess dropped) |
 
@@ -770,8 +771,9 @@ and a `client` rule `to:` stay IP/CIDR-only. An earlier `block { to: 10.0.0.0/8 
 still rejects a domain that *resolves* into a denied range, so deny-by-default
 and DNS-rebinding protection are preserved.
 
-A request for a name that no rule could allow, whatever it resolves to, is
-refused without a DNS lookup.
+A CONNECT request for a name that no rule could allow, whatever it resolves to,
+is refused without a DNS lookup. UDP datagrams addressed to a hostname are
+resolved first and then checked against the rules.
 
 Hostname patterns use a strict DNS-label grammar: each label is 1–63 characters
 of `a-z`, `0-9`, and `-` (not starting or ending with a hyphen), matched
@@ -1041,7 +1043,8 @@ compatibility shim that forwards to `alighieri.sh`.)
 From an extracted release, keep the archive and run `upgrade` or `install`
 directly from its root; the menu and command-line actions automatically reuse
 the archive's bundled binary. From a source checkout, those actions reuse an
-existing release build or build one with Cargo. Status, logs, and uninstall need
+existing release build if it is not older than the sources, and otherwise build
+one with Cargo. Status, logs, and uninstall need
 no source artifact.
 
 The installer puts the binary at `/usr/local/bin/alighieri`, creates a
@@ -1462,7 +1465,7 @@ inspection, stop, and uninstall, see
 The public Rust API covers the configuration model and parser, crate-wide
 `Error`/`Result`, `Server` lifecycle, runtime shutdown/reload drivers, and the
 feature-gated plugin SDK. Alighieri is pre-1.0: within a minor release line
-(for example `0.7.x`), patch releases preserve compatibility for those
+(for example `0.9.x`), patch releases preserve compatibility for those
 documented interfaces, and intentional breaking changes require a new minor
 release. Engine, wire-protocol, relay, platform, and CLI-support internals are
 not part of that compatibility contract. See the complete
@@ -1472,7 +1475,7 @@ The `plugins` feature adds an in-process SDK:
 
 ```toml
 [dependencies]
-alighieri = { version = "0.7", features = ["plugins"] }
+alighieri = { version = "0.9", features = ["plugins"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 ```
 

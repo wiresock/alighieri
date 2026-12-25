@@ -1522,7 +1522,7 @@ fn list_users(target: UserTarget, json: bool) -> ExitCode {
         Ok(target) => target,
         Err(exit) => return exit,
     };
-    let text = match std::fs::read_to_string(&target.userlist) {
+    let text = match alighieri::auth::read_regular_file(&target.userlist) {
         Ok(text) => text,
         Err(error) => {
             return user_failure(
@@ -1577,7 +1577,7 @@ fn verify_user(username: String, target: UserTarget, password_stdin: bool, json:
         Ok(target) => target,
         Err(exit) => return exit,
     };
-    let text = match std::fs::read_to_string(&target.userlist) {
+    let text = match alighieri::auth::read_regular_file(&target.userlist) {
         Ok(text) => text,
         Err(error) => {
             return user_failure(

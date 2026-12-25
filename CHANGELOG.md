@@ -22,9 +22,10 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   The limit was only checked when a connection was accepted, so a client could
   open many connections first and try one password on each. A credential check
   now reserves its place against the limit before it runs. Each client address
-  is also limited to 8 credential checks in progress at once (further ones
-  wait), so one client can no longer occupy every password-hashing worker and
-  lock out everyone else's logins.
+  is also limited to 3 userlist password checks in progress at once, one fewer
+  than there are workers, or 16 `auth.command` runs out of 64 (further ones
+  wait), so one client can no longer occupy every worker and lock out everyone
+  else's logins.
 - **Log forging through usernames.** A username containing a newline or
   `key=value` text was written to the log unescaped and could fake log records
   or fields. Such values are now quoted and escaped.
@@ -39,14 +40,14 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - **DNS oracle for clients with no access.** A destination name was resolved
   before the rules were consulted, so a client that no rule allows to connect
   anywhere could still make the proxy resolve names and tell from the reply
-  which exist. A request that no rule could allow is now refused before any
-  lookup.
+  which exist. A CONNECT request that no rule could allow is now refused before
+  any lookup.
 - **Configuration wizard:** it now only answers requests addressed to its own
   loopback URL and refuses form submissions a browser attributes to another
   site, closing DNS-rebinding and cross-site requests. It saves at most once
-  per run, replaces an existing file only if that file is the path it was
-  started for or is recognisably an Alighieri configuration, and requires the
-  trusted client range to be exactly one network (extra text was written into
+  per run, replaces an existing file only if that file is empty, is the path it
+  was started for or is recognisably an Alighieri configuration, and requires
+  the trusted client range to be exactly one network (extra text was written into
   the generated rule and could widen it). One silent connection no longer
   blocks the wizard for everyone else.
 - **Windows service data directory ownership is verified.** Hardening applied a
@@ -63,7 +64,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 ### Fixed
 
 - A relay that ended with an error reported zero bytes; the bytes forwarded
-  before the error are now counted in metrics, logs and plugin statistics.
+  before the error are now counted in metrics and plugin statistics. (A plugin
+  that takes over the relay still reports none on error.)
 - A plain TCP peer that accepted data slowly but steadily could be cut off by
   `iotimeout` in the middle of a large write. (A TLS client is still measured
   per 32 KiB chunk.)
@@ -88,16 +90,16 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - The metrics endpoint did not answer a request without header fields.
 - A userlist or configuration file starting with a UTF-8 byte order mark
   (written by some Windows editors) lost its first entry or failed to parse.
-- ANSI colour codes were written to log files and pipes; colour is now used
-  only when every console sink is a terminal and `NO_COLOR` is unset.
+- ANSI colour codes were written to pipes and redirected output; colour is now
+  used only when every console sink is a terminal and `NO_COLOR` is unset.
 - Plugins: `on_flow_end` was sent to plugins whose `on_flow` never ran because
   an earlier plugin denied the flow. It now reaches only plugins that saw the
   flow begin, and a plugin that never returns from it no longer holds the
   connection open.
 - RDP transport: the remote agent now aborts a pending resolve or connect as
-  soon as the client cancels it. Previously a few dozen requests to a
-  slow-resolving name or unreachable address could occupy every agent slot for
-  up to 30 seconds and make unrelated connections fail. Requires the updated
+  soon as the client cancels it. Previously cancelled requests to a
+  slow-resolving name or unreachable address kept their agent slots for up to
+  30 seconds, and enough of them (128) made unrelated connections fail. Requires the updated
   `alighieri-rdp-agent.exe` on the remote machine.
 - RDP transport: `dns.tryall` now tries the remaining resolved addresses after
   one of them times out, as direct egress does.
@@ -148,8 +150,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - On Unix the soft open-file limit is raised at start-up to at least 65536,
   or more if `maxconnections` needs it (each connection needs up to three
   descriptors), up to the hard limit, with a warning if that is still too low.
-  Previously the default limit of 1024 was exhausted at about a third of the
-  default `maxconnections`.
+  Previously the default limit of 1024 was exhausted at about half of the
+  default `maxconnections`, or a third for UDP associations.
 - The generated systemd unit sets `LimitNOFILE=65536:524288` and the macOS
   LaunchDaemon sets a soft `NumberOfFiles` limit of 65536. Existing Linux
   installs pick this up by re-running `scripts/alighieri.sh install`; `upgrade`

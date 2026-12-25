@@ -161,9 +161,14 @@ impl Connection {
             // alone lets a client that opened many connections up front have one
             // guess evaluated on each of them. A client with too many checks
             // already in flight waits here for one to settle.
+            let max_in_flight = if self.command_auth.is_some() {
+                crate::auth::MAX_AUTH_COMMANDS_PER_CLIENT
+            } else {
+                crate::auth::MAX_PASSWORD_VERIFICATIONS_PER_CLIENT
+            };
             let attempt = match tokio::time::timeout(
                 self.config.handshake_timeout,
-                self.abuse.begin_auth_attempt(self.peer.ip()),
+                self.abuse.begin_auth_attempt(self.peer.ip(), max_in_flight),
             )
             .await
             {

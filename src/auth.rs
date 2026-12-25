@@ -42,6 +42,14 @@ const MAX_CONCURRENT_PASSWORD_VERIFICATIONS: usize = 4;
 /// CPU-bound `MAX_CONCURRENT_PASSWORD_VERIFICATIONS`; excess handshakes wait for
 /// a slot and are denied if they cannot obtain one within the handshake timeout.
 const MAX_CONCURRENT_AUTH_COMMANDS: usize = 64;
+/// Most credential checks one client may have in flight at once (further ones
+/// wait their turn). Each is below the size of the pool it draws on, so one
+/// client flooding bogus logins always leaves workers free for the others.
+/// Legitimate bursts are only queued, and verified credentials are cached.
+pub(crate) const MAX_PASSWORD_VERIFICATIONS_PER_CLIENT: u64 =
+    MAX_CONCURRENT_PASSWORD_VERIFICATIONS as u64 - 1;
+/// As [`MAX_PASSWORD_VERIFICATIONS_PER_CLIENT`], for `auth.command`.
+pub(crate) const MAX_AUTH_COMMANDS_PER_CLIENT: u64 = MAX_CONCURRENT_AUTH_COMMANDS as u64 / 4;
 /// Upper bound on how long the detached reaper waits for a killed verifier child
 /// to terminate before giving up. A SIGKILLed process dies almost immediately;
 /// this only guards against one briefly stuck uninterruptibly, after which the
@@ -572,7 +580,8 @@ fn verify_stored(stored: Option<&StoredCredential>, password: &str) -> bool {
 /// process from exiting. Opening without blocking and checking the file type
 /// first turns that into an immediate, explained error. Symbolic links to a
 /// regular file are followed, as before.
-fn read_regular_file(path: &Path) -> std::io::Result<String> {
+#[doc(hidden)]
+pub fn read_regular_file(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
 
     let mut options = std::fs::OpenOptions::new();
