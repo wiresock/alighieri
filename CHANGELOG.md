@@ -6,6 +6,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-25
+
 ### Security
 
 - **TLS relays could stall.** The relay never flushed the client-side TLS
@@ -174,6 +176,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `scripts/macos-daemon.sh` uses a fixed system `PATH` when run as root on
   macOS, so tools are not resolved from user-writable directories kept by
   `sudo`.
+- Updated locked Rust dependencies (`libc` 0.2.192, `tracing-subscriber` 0.3.24).
+- Refreshed CI and release actions (`taiki-e/install-action` 2.91.5, `Swatinem/rust-cache`, `softprops/action-gh-release` 3.1.0) and the Rust 1.100 container builder image.
 
 ## [0.9.0] - 2026-12-16
 
@@ -1137,7 +1141,8 @@ commercial license available for proprietary use (see
 - Configuration validation (`--check`, `--check --json`), machine-readable
   reload metadata (`config metadata --json`), and a `--version` / `-V` flag.
 
-[Unreleased]: https://github.com/wiresock/alighieri/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/wiresock/alighieri/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/wiresock/alighieri/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/wiresock/alighieri/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/wiresock/alighieri/compare/v0.7.3...v0.8.0
 [0.7.3]: https://github.com/wiresock/alighieri/compare/v0.7.2...v0.7.3
