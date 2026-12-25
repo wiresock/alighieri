@@ -211,12 +211,12 @@ impl Connection {
             {
                 match &self.command_auth {
                     Some(cmd) => {
-                        let _worker = worker;
-                        cmd.verify_async(
+                        cmd.verify_async_holding(
                             &creds.username,
                             &creds.password,
                             cache_ttl,
                             self.config.handshake_timeout,
+                            worker,
                         )
                         .await
                     }

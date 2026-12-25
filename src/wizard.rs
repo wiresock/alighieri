@@ -8052,11 +8052,14 @@ check(udpFieldsControl.hidden && rangeControl.disabled && advertiseControl.disab
         let response = respond(&generate_to(&sneaky), &state);
 
         assert_eq!(response.status, 409, "{}", response.body);
-        assert!(
-            response.body.contains("which is not an existing directory"),
-            "{}",
-            response.body
-        );
+        // Windows collapses `missing\..` before looking, so there the check sees
+        // the existing file itself and refuses for that reason.
+        let reason = if cfg!(windows) {
+            "refusing to overwrite"
+        } else {
+            "which is not an existing directory"
+        };
+        assert!(response.body.contains(reason), "{}", response.body);
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), original);
         // Nothing was created either: no directory, backup or temp file.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);

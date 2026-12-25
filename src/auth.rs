@@ -28,7 +28,7 @@ use password_hash::{
     rand_core::{OsRng, RngCore},
     PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::errors::{Error, Result};
 use crate::util::constant_time_eq;
@@ -345,6 +345,21 @@ impl CommandAuth {
         cache_ttl: Option<Duration>,
         timeout: Duration,
     ) -> AuthOutcome {
+        self.verify_async_holding(username, password, cache_ttl, timeout, ())
+            .await
+    }
+
+    /// [`Self::verify_async`], keeping `hold` alive for as long as the check
+    /// occupies a concurrency slot. A killed verifier can take a while to die,
+    /// so that can be longer than this future lives.
+    pub async fn verify_async_holding<H: Send + 'static>(
+        &self,
+        username: &str,
+        password: &str,
+        cache_ttl: Option<Duration>,
+        timeout: Duration,
+        hold: H,
+    ) -> AuthOutcome {
         // Reject credentials containing a stdin line delimiter (LF or CR) or a
         // NUL up front — before any cache/tag work — so such pathological input
         // can neither reach the command nor desync the two-line stdin framing
@@ -368,7 +383,8 @@ impl CommandAuth {
         // and the wait for a verdict — by `timeout`. On expiry the in-flight
         // child is killed and reaped out of band by its guard, and the timeout is
         // surfaced distinctly so callers log it like the userlist path.
-        let allowed = match tokio::time::timeout(timeout, self.run(username, password)).await {
+        let allowed = match tokio::time::timeout(timeout, self.run(username, password, hold)).await
+        {
             Ok(ok) => ok,
             Err(_) => {
                 // The connection layer logs the timeout at WARN (with peer/user);
@@ -390,7 +406,7 @@ impl CommandAuth {
         AuthOutcome::Allowed
     }
 
-    async fn run(&self, username: &str, password: &str) -> bool {
+    async fn run<H: Send + 'static>(&self, username: &str, password: &str, hold: H) -> bool {
         // Cap concurrent verifier processes so a burst of handshakes cannot fork
         // an unbounded number of children. When saturated this awaits a free slot
         // until the surrounding `timeout` denies the attempt. The owned permit is
@@ -419,7 +435,7 @@ impl CommandAuth {
         // The guard kills and reaps the child on every exit from here — including
         // cancellation when the surrounding `timeout` fires mid-run — and holds
         // the permit until that reap completes.
-        let mut guard = ChildReaper::new(child, permit);
+        let mut guard = ChildReaper::new(child, (permit, hold));
         // Deliver the two credential lines as separate chunks, so stdin delivery
         // does not allocate one buffer holding both secrets. If delivery fails —
         // the verifier exited or closed stdin before reading them — the
@@ -450,23 +466,25 @@ impl CommandAuth {
     }
 }
 
-/// Owns a spawned verifier child (and its concurrency permit) and guarantees the
+/// Owns a spawned verifier child (and `slots`, which count it: the concurrency
+/// permit and the caller's per-client one, released in that order) and
+/// guarantees the
 /// child is killed and reaped even if the future is cancelled (e.g. the
 /// verification timeout fires mid-run). Reaping runs in a detached task so it
 /// neither blocks nor extends the caller; on the normal path the child is
-/// awaited directly and the guard disarmed. The permit is held until the reap
-/// completes, so the concurrency slot is not freed while the child is still
+/// awaited directly and the guard disarmed. The slots are held until the reap
+/// completes, so they are not freed while the child is still
 /// terminating. `kill_on_drop` backstops the kill if no runtime is available.
-struct ChildReaper {
+struct ChildReaper<S: Send + 'static> {
     child: Option<tokio::process::Child>,
-    permit: Option<OwnedSemaphorePermit>,
+    slots: Option<S>,
 }
 
-impl ChildReaper {
-    fn new(child: tokio::process::Child, permit: OwnedSemaphorePermit) -> Self {
+impl<S: Send + 'static> ChildReaper<S> {
+    fn new(child: tokio::process::Child, slots: S) -> Self {
         ChildReaper {
             child: Some(child),
-            permit: Some(permit),
+            slots: Some(slots),
         }
     }
 
@@ -474,18 +492,18 @@ impl ChildReaper {
         self.child.as_mut().expect("child present until disarmed")
     }
 
-    /// Releases the child and its permit once the child has already been reaped,
+    /// Releases the child and its slots once the child has already been reaped,
     /// making `Drop` a no-op.
     fn disarm(&mut self) {
         self.child = None;
-        self.permit = None;
+        self.slots = None;
     }
 }
 
-impl Drop for ChildReaper {
+impl<S: Send + 'static> Drop for ChildReaper<S> {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let permit = self.permit.take();
+            let slots = self.slots.take();
             let _ = child.start_kill();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
@@ -495,11 +513,11 @@ impl Drop for ChildReaper {
                     // running. On timeout `child` drops here, so `kill_on_drop`
                     // plus tokio's orphan queue take over the reap.
                     let _ = tokio::time::timeout(REAP_WAIT_TIMEOUT, child.wait()).await;
-                    // Release the concurrency slot only now the child is reaped.
-                    drop(permit);
+                    // Release the slots only now the child is reaped.
+                    drop(slots);
                 });
             }
-            // With no runtime, `child` and `permit` drop now; `kill_on_drop` plus
+            // With no runtime, `child` and `slots` drop now; `kill_on_drop` plus
             // the orphan queue reap the child.
         }
     }
@@ -1092,13 +1110,13 @@ mod tests {
         // scheduling (and on other tests sharing the workers), so try a few
         // times; a hold tied to the future instead is released every time.
         let mut outlived = false;
-        for _ in 0..50 {
+        for _ in 0..500 {
             let hold = Arc::new(());
             let check = tokio::spawn({
                 let (db, hold) = (db.clone(), hold.clone());
                 async move { db.verify_async_holding("alice", "x", None, hold).await }
             });
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
             let finished = check.is_finished();
             check.abort();
             let _ = check.await;
@@ -1252,6 +1270,38 @@ mod tests {
                 .await,
             AuthOutcome::TimedOut
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_killed_verifier_keeps_its_hold_until_it_is_reaped() {
+        let auth = CommandAuth::new(&[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exec sleep 30".to_string(),
+        ])
+        .unwrap();
+        let hold = Arc::new(());
+        let outcome = auth
+            .verify_async_holding(
+                "alice",
+                "secret",
+                None,
+                Duration::from_millis(200),
+                hold.clone(),
+            )
+            .await;
+        assert_eq!(outcome, AuthOutcome::TimedOut);
+        // The reaping task shares this single-threaded runtime and has not run
+        // yet, so the killed process is still accounted for.
+        assert_eq!(Arc::strong_count(&hold), 2);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&hold) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the hold is released once the verifier is reaped");
     }
 
     #[cfg(unix)]
