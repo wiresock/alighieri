@@ -114,8 +114,8 @@ fn raise_fd_limit(config: &Config) {
             needed,
             maxconnections = config.max_connections,
             "the open-file limit is too low for 'maxconnections': connections will start \
-             failing before that many are open — raise the limit (systemd 'LimitNOFILE=', \
-             launchd 'SoftResourceLimits', or 'ulimit -n') or lower 'maxconnections'"
+             failing before that many are open — raise the hard limit (systemd 'LimitNOFILE=', \
+             launchd 'HardResourceLimits', or 'ulimit -Hn') or lower 'maxconnections'"
         );
     }
 }

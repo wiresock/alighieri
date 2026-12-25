@@ -1859,6 +1859,8 @@ pub(crate) struct AgentPolicy {
     pub(crate) resolve_timeout: Duration,
     pub(crate) connect_timeout: Duration,
     pub(crate) io_timeout: Duration,
+    /// Bounds concurrent blocking lookups; process-wide outside tests.
+    dns_workers: &'static Semaphore,
 }
 
 impl Default for AgentPolicy {
@@ -1870,6 +1872,7 @@ impl Default for AgentPolicy {
             resolve_timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(30),
             io_timeout: Duration::ZERO,
+            dns_workers: &DNS_WORKER_SLOTS,
         }
     }
 }
@@ -2475,7 +2478,7 @@ async fn resolve_remote(
     policy: &AgentPolicy,
 ) -> io::Result<Vec<SocketAddr>> {
     let policy = policy.clone();
-    let lookup = run_dns_lookup(&DNS_WORKER_SLOTS, move || {
+    let lookup = run_dns_lookup(policy.dns_workers, move || {
         let addresses = (hostname.as_str(), port).to_socket_addrs()?;
         let mut result = Vec::new();
         for address in addresses {
@@ -4746,13 +4749,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         // With no DNS worker free every lookup stays pending until it is
-        // cancelled, just as a slow resolver would keep it.
-        let dns_workers = DNS_WORKER_SLOTS
-            .acquire_many(protocol::MAX_STREAMS)
-            .await
-            .unwrap();
+        // cancelled, just as a slow resolver would keep it. The pool is this
+        // test's own, so tests running alongside keep theirs.
+        let policy = AgentPolicy {
+            dns_workers: Box::leak(Box::new(Semaphore::new(0))),
+            ..AgentPolicy::default()
+        };
         let (mut local, remote) = tokio::io::duplex(128 * 1024);
-        let agent = tokio::spawn(run_agent_session(remote, AgentPolicy::default()));
+        let agent = tokio::spawn(run_agent_session(remote, policy));
         let limits = handshake(&mut local, Role::Local).await.unwrap();
         let cancelled: Vec<u32> = (0..limits.max_streams).map(|index| 2 * index + 1).collect();
         let fresh = 2 * limits.max_streams + 1;
@@ -4800,7 +4804,6 @@ mod tests {
             }
         }
         assert_eq!(acknowledged, cancelled);
-        drop(dns_workers);
 
         // Reaping the aborted operations did not end the generation.
         protocol::write_frame(&mut local, &Frame::Ping { nonce: 7 })

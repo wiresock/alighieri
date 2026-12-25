@@ -106,6 +106,8 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - Windows service: the first stop request now reports `STOP_PENDING` at once,
   with a wait hint that covers `shutdown.draintimeout`, so the Service Control
   Manager no longer treats a long drain as a hang or delivers further controls.
+- Windows service: when the server failed on its own, the service thread never
+  finished, so the last log records were not flushed.
 - Configuration wizard: an IPv6 listen address or trusted range produced a
   configuration whose IPv4-only rules denied every IPv6 client; these are now
   rejected with an explanation (use `0.0.0.0`, or add IPv6 rules by hand). Userlist and log paths from an imported configuration are no
@@ -146,10 +148,10 @@ project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   descriptors), up to the hard limit, with a warning if that is still too low.
   Previously the default limit of 1024 was exhausted at about a third of the
   default `maxconnections`.
-- The generated systemd unit sets `LimitNOFILE=65536` and the macOS
-  LaunchDaemon sets `NumberOfFiles` to 65536. Existing Linux installs pick this
-  up by re-running `scripts/alighieri.sh install`; `upgrade` warns when the
-  installed unit still has a lower limit.
+- The generated systemd unit sets `LimitNOFILE=65536:524288` and the macOS
+  LaunchDaemon sets a soft `NumberOfFiles` limit of 65536. Existing Linux
+  installs pick this up by re-running `scripts/alighieri.sh install`; `upgrade`
+  warns when the installed unit's hard limit is below 65536.
 - Release archives record uid/gid 0 instead of the build runner's identity.
 - CI: the crates.io publish job no longer compiles the package (verification
   moved to a job that cannot request the publishing token), the container

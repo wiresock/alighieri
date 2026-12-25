@@ -34,11 +34,14 @@ LOG_DIR="/var/log/alighieri"
 # systemd StateDirectory: created on start, owned by the service user, and kept
 # writable under ProtectSystem=strict. Holds the ACME certificate cache.
 STATE_DIR="/var/lib/${SERVICE_NAME}"
-# Descriptor limit written into the unit. Every relayed connection holds two
-# sockets (client and upstream) besides listeners, DNS, and log files, so
-# systemd's default soft limit of 1024 cannot serve the server's default
-# maxconnections of 1024.
+# Descriptor limits written into the unit as soft:hard. Every relayed connection
+# holds two sockets (client and upstream) besides listeners, DNS, and log files,
+# so systemd's default soft limit of 1024 cannot serve the server's default
+# maxconnections of 1024. The hard limit is systemd's own usual default: the
+# server raises its soft limit further when maxconnections needs it, and a lower
+# hard limit here would stop it from doing so.
 SERVICE_NOFILE_LIMIT=65536
+SERVICE_NOFILE_HARD_LIMIT=524288
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 CONFIG_FILE="${CONFIG_DIR}/${SERVICE_NAME}.conf"
 
@@ -382,7 +385,7 @@ prepare_mutating_lifecycle_command() {
     if [ -e "${UNIT_FILE}.migration" ] || [ -L "${UNIT_FILE}.migration" ]; then
         resolve_installer_fs_helper_source
         stage_installer_fs_helper_for_recovery ||
-            die "could not stage the privileged installer companion for transaction recovery: ${STAGED_FS_HELPER_REJECTED}. It needs a root-controlled directory that permits execution; remount one of those with exec, or pass --prefix naming a root-owned directory on such a filesystem"
+            die "could not stage the privileged installer companion for transaction recovery: ${STAGED_FS_HELPER_REJECTED}. It needs a root-controlled directory that permits execution; remount one of those with exec, then retry"
     fi
     recover_interrupted_legacy_unit_transaction
 }
@@ -5202,7 +5205,7 @@ run_selftest() {
             result=1
         section="$(awk '/^\[/ { section = $0 } /^LimitNOFILE=/ { print section "|" $0 }' \
             "$unit")"
-        [ "$section" = "[Service]|LimitNOFILE=65536" ] || result=1
+        [ "$section" = "[Service]|LimitNOFILE=65536:524288" ] || result=1
         # Released templates are byte-exact fingerprints and must not gain it.
         if render_legacy_unit_v0_1 /a /b | grep -q '^LimitNOFILE=' ||
             render_legacy_unit_v0_2_to_v0_4 /a /b '' | grep -q '^LimitNOFILE='; then
@@ -5211,18 +5214,22 @@ run_selftest() {
         command rm -f -- "$unit"
         command rmdir -- "$limit_tmp"
 
-        _descriptor_warning() { # mocked LimitNOFILESoft value, or "fail"
+        _descriptor_warning() { # mocked hard LimitNOFILE value, or "fail"
             local value="$1"
             systemctl() {
                 [ "$value" != fail ] || return 1
+                case " $* " in
+                    *' --property=LimitNOFILE '*) ;;
+                    *) return 1 ;;
+                esac
                 printf '%s\n' "$value"
             }
             warn_low_descriptor_limit 2>&1
             unset -f systemctl
         }
-        warning="$(_descriptor_warning 1024)"
+        warning="$(_descriptor_warning 4096)"
         case "$warning" in
-            *'1024 open files'*'LimitNOFILE=65536'*' install') ;;
+            *'4096 open files'*'LimitNOFILE=65536:524288'*' install') ;;
             *) result=1 ;;
         esac
         for warning in 65536 524288 infinity 18446744073709551615 '' fail; do
@@ -8139,7 +8146,7 @@ Restart=on-failure
 RestartSec=5
 # Each relayed connection holds two sockets, so systemd's default soft limit of
 # 1024 descriptors cannot serve the default maxconnections of 1024.
-LimitNOFILE=$SERVICE_NOFILE_LIMIT
+LimitNOFILE=$SERVICE_NOFILE_LIMIT:$SERVICE_NOFILE_HARD_LIMIT
 
 # Hardening. CAP_NET_BIND_SERVICE is granted (below) only when the config needs
 # a privileged port — an internal: port under 1024, or ACME, whose TLS-ALPN-01
@@ -8214,18 +8221,20 @@ service_failure_hint() {
     printf '%s' "inspect it with: systemctl status ${SERVICE_NAME}.service --no-pager; journalctl -u ${SERVICE_NAME}.service -n 50 --no-pager"
 }
 
-# A unit written before LimitNOFILE was added keeps systemd's 1024-descriptor
-# soft limit, and upgrade deliberately leaves a current-format unit untouched.
-# Say so instead of leaving the old limit in place silently.
+# A unit written before LimitNOFILE was added keeps the system's defaults, and
+# upgrade deliberately leaves a current-format unit untouched. The server raises
+# its own soft limit, so only a low hard limit (4096 before systemd 240) is a
+# problem; say so instead of leaving it in place silently.
 warn_low_descriptor_limit() {
-    local soft
-    soft="$(systemctl show --property=LimitNOFILESoft --value \
+    local hard
+    # LimitNOFILE is the hard limit; the soft one is LimitNOFILESoft.
+    hard="$(systemctl show --property=LimitNOFILE --value \
         -- "${SERVICE_NAME}.service" 2>/dev/null)" || return 0
-    case "$soft" in
+    case "$hard" in
         '' | *[!0-9]* | ??????????*) return 0 ;; # unknown, "infinity", or huge
     esac
-    [ "$soft" -lt "$SERVICE_NOFILE_LIMIT" ] || return 0
-    warn "the installed unit limits $SERVICE_NAME to $soft open files, about $((soft / 2)) concurrent relayed connections; newly generated units set LimitNOFILE=$SERVICE_NOFILE_LIMIT. Regenerate the managed unit with: sudo $0 install"
+    [ "$hard" -lt "$SERVICE_NOFILE_LIMIT" ] || return 0
+    warn "the installed unit caps $SERVICE_NAME at $hard open files, about $((hard / 2)) concurrent relayed connections; newly generated units set LimitNOFILE=$SERVICE_NOFILE_LIMIT:$SERVICE_NOFILE_HARD_LIMIT. If that is too few, add the setting in a drop-in (systemctl edit $SERVICE_NAME) or regenerate the managed unit with: sudo $0 install"
 }
 
 activate_prevalidated_service() {

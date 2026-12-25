@@ -2271,6 +2271,35 @@ mod tests {
     }
 
     #[test]
+    fn securing_a_single_path_the_caller_owns_succeeds_without_elevation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        // `harden_directory_dacl` also walks the directory, which the DACL it
+        // just applied denies to a non-elevated caller, so the tests around this
+        // one skip there. Securing one file involves no walk: elevated it ends up
+        // owned by Administrators, otherwise by the caller, and both must be
+        // accepted.
+        let parent = tempfile::tempdir().unwrap();
+        let file = parent.path().join("alighieri.conf");
+        std::fs::write(&file, b"# config").unwrap();
+
+        let secured = secure_path_acl(&file);
+        const READ_CONTROL: u32 = 0x0002_0000;
+        let owner = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .open(&file)
+            .and_then(|handle| read_owner(handle.as_raw_handle() as _));
+        // Restore access before asserting so the temp dir is always removable.
+        reset_dacl_for_cleanup(&file);
+
+        secured.expect("securing a file the caller owns must succeed");
+        let owner = owner.unwrap().expect("the file must have an owner");
+        let caller = current_user_sid().unwrap();
+        assert!(is_trusted_owner(&owner, Some(&caller)), "owner {owner}");
+    }
+
+    #[test]
     fn hardening_leaves_existing_children_with_a_trusted_owner() {
         // The owner check runs for every re-secured child too, not only the base.
         let parent = tempfile::tempdir().unwrap();

@@ -39,6 +39,10 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 /// control handler's first one.
 const STOP_FINALIZE_WAIT_HINT: Duration = Duration::from_secs(10);
 
+/// Longest the runtime may take to wind down once the server has returned. Well
+/// inside [`STOP_FINALIZE_WAIT_HINT`], which covers it.
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 static SERVICE_CONFIG_OVERRIDE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Everything the SCM control handler shares with the service thread.
@@ -311,6 +315,14 @@ fn run_service() -> windows_service::Result<()> {
         }
     };
 
+    // When the server ended on its own, the blocking task waiting for a stop
+    // request is still parked: its sender lives in `SERVICE_CONTROL`. Release it,
+    // and bound the wait for any other blocking task. Simply dropping the runtime
+    // waits for them without limit, so this function would never return and the
+    // log guard would never flush.
+    release_stop_waiter();
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+
     set_stopped(&status_handle, exit_code)?;
     event_log::report(
         EventLevel::Info,
@@ -450,6 +462,14 @@ fn report_stop_finalizing(status_handle: &ServiceStatusHandle) -> windows_servic
         ),
     };
     status_handle.set_service_status(status)
+}
+
+/// Wakes the task waiting for a stop request once the server no longer needs
+/// one. A no-op when a stop was what ended the server.
+fn release_stop_waiter() {
+    if let Some(state) = lock_service_control().as_ref() {
+        let _ = state.shutdown_tx.send(());
+    }
 }
 
 fn set_stopped(

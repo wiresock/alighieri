@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Provision and install the Alighieri macOS public-TLS LaunchDaemon.
 #
 #   sudo ./scripts/macos-daemon.sh provision
@@ -44,8 +44,11 @@ PROVISION_LOCK_SLEEP=0.05
 INSTALL_LOCK_DEPTH=0
 LOCK_HOLDER_PID=""
 # launchctl bootout returns before launchd has finished removing the job. Poll
-# for up to BOOTOUT_WAIT_RETRIES * BOOTOUT_WAIT_SLEEP seconds (about 10).
-BOOTOUT_WAIT_RETRIES=100
+# for up to BOOTOUT_WAIT_RETRIES * BOOTOUT_WAIT_SLEEP seconds (at least 45).
+# The daemon drains connections for shutdown.draintimeout (10 s by default) plus
+# up to 5 s of teardown, and launchd kills a job that takes longer than its exit
+# timeout (20 s by default), so this leaves room for either.
+BOOTOUT_WAIT_RETRIES=450
 BOOTOUT_WAIT_SLEEP=0.1
 # Set only by __selftest, in-process. Keeps every generated plist under the
 # fixture tree even where a test double reports uid 0 on macOS.
@@ -892,7 +895,9 @@ xml_escape() {
 
 # launchd starts jobs with a soft limit of 256 descriptors. Each relayed
 # connection holds two sockets, so the default maxconnections of 1024 needs
-# well over 2048; NumberOfFiles raises the limit before the daemon starts.
+# well over 2048; NumberOfFiles raises the limit before the daemon starts. Only
+# the soft limit is set: the server raises it further when maxconnections needs
+# it, and a hard limit here would stop it from doing so.
 # doc/macos-launchdaemon.plist is this template rendered for DEFAULT_ROOT.
 write_plist() {
   local root="$1" plist="$2"
@@ -922,11 +927,6 @@ write_plist() {
 	<key>KeepAlive</key>
 	<true/>
 	<key>SoftResourceLimits</key>
-	<dict>
-		<key>NumberOfFiles</key>
-		<integer>65536</integer>
-	</dict>
-	<key>HardResourceLimits</key>
 	<dict>
 		<key>NumberOfFiles</key>
 		<integer>65536</integer>
@@ -2135,21 +2135,22 @@ EOF
   grep -Fq "${root}/bin/alighieri" "$root/${PLIST_LABEL}.plist" \
     || fail "generated plist missing staged binary path"
   # launchd's default of 256 descriptors is below what the default
-  # maxconnections needs; both limits must be raised in the generated plist.
-  local limit_key
-  for limit_key in SoftResourceLimits HardResourceLimits; do
-    [[ "$(awk -v key="$limit_key" '
-      $0 ~ "<key>" key "</key>" { in_limits = 1; next }
-      in_limits && /<key>NumberOfFiles<\/key>/ {
-        getline
-        gsub(/.*<integer>|<\/integer>.*/, "")
-        print
-        exit
-      }
-      in_limits && /<\/dict>/ { exit }
-    ' "$root/${PLIST_LABEL}.plist")" == "65536" ]] \
-      || fail "generated plist missing ${limit_key} NumberOfFiles 65536"
-  done
+  # maxconnections needs; the generated plist must raise the soft limit and
+  # must not lower the hard one, which the server may need to go beyond.
+  [[ "$(awk '
+    /<key>SoftResourceLimits<\/key>/ { in_limits = 1; next }
+    in_limits && /<key>NumberOfFiles<\/key>/ {
+      getline
+      gsub(/.*<integer>|<\/integer>.*/, "")
+      print
+      exit
+    }
+    in_limits && /<\/dict>/ { exit }
+  ' "$root/${PLIST_LABEL}.plist")" == "65536" ]] \
+    || fail "generated plist missing SoftResourceLimits NumberOfFiles 65536"
+  if grep -Fq HardResourceLimits "$root/${PLIST_LABEL}.plist"; then
+    fail "generated plist must not cap the hard descriptor limit"
+  fi
   # The documented example is the generated plist for the default root.
   local doc_plist
   doc_plist="$(dirname "$SCRIPT_PATH")/../doc/macos-launchdaemon.plist"
