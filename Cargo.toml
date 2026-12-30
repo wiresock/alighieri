@@ -80,7 +80,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 anyhow = "1"
 thiserror = "2"
 password-hash = { version = "0.5", features = ["rand_core"] }
-rpassword = "7"
+rpassword = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = "1"
